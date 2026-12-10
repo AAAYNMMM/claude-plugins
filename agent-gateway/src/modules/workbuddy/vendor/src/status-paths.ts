@@ -14,6 +14,8 @@
 
 import type { WorkBuddyBusyLevel } from './busy.ts'
 import type { WorkBuddyPromo } from './promo.ts'
+import { parseUpstreamResetAt, redactUpstreamText } from './probe.ts'
+import type { WorkBuddyCatalogDegradation } from './upstream.ts'
 
 /** Plugin-owned usage endpoint consumed by its browser half. */
 export const WORKBUDDY_USAGE_PATH = '/plugins/dsh-connect-workbuddy/usage'
@@ -57,6 +59,22 @@ export const WORKBUDDY_PLAN_URL = 'https://www.workbuddy.cn/profile/plans-usage'
 export const WORKBUDDY_BENEFIT_CLAIM_PATH = '/plugins/dsh-connect-workbuddy/benefit/claim'
 /** Plugin-owned live model refresh endpoint. */
 export const WORKBUDDY_MODELS_REFRESH_PATH = '/plugins/dsh-connect-workbuddy/models/refresh'
+/**
+ * Plugin-owned PRICE refresh endpoint: re-reads the upstream's multipliers and
+ * promotion badges for the models the saved directory already has.
+ *
+ * A SEPARATE route from {@link WORKBUDDY_MODELS_REFRESH_PATH}, not a parameter on
+ * it, because the two make DIFFERENT promises. That one answers "what does the
+ * upstream offer now" and may therefore add and withdraw rows; this one answers
+ * "what do my existing models cost now" and must never change availability. One
+ * route answering both would leave the card unable to tell which of the two it
+ * got, and a scheduled job pointed at the wrong one would rewrite the user's
+ * roster on a timer.
+ *
+ * The scheduled runner calls the same Host function; this route exists for the
+ * card's "refresh now" button and for a person testing the feature.
+ */
+export const WORKBUDDY_MULTIPLIERS_REFRESH_PATH = '/plugins/dsh-connect-workbuddy/models/multipliers'
 /**
  * Plugin-owned MEDIA model list endpoint (image + video, read from the region's
  * `/v3/config`).
@@ -141,19 +159,18 @@ export const WORKBUDDY_DEVICE_PROFILE_PATH = '/plugins/dsh-connect-workbuddy/dev
 /**
  * 真实设备参数（本机安装的桌面端 Turing Shield SDK）的状态与取值。
  *
- * - `GET` → `{ tier, sdk, token }`，`token` 只有掩码与长度。
+ * - `GET` → `{ tier, sdk, token }`，`token` 只有掩码与长度；另带 `sdkEnabled`
+ *   （总开关的当前值），供卡片画出那个勾选框。
  * - `POST ?action=refresh` → 强制重取一次，再返回同一形状。
  * - `POST ?action=reveal` → `{ token }`，完整值，**只在用户显式点击时**。
+ * - `POST ?action=enable|disable` → 写总开关。
  *
  * 为什么把"完整值"单独做成一个动作：这是一枚能代表这台机器的凭据，卡片是
  * 一个会被截图、被贴进 issue 的界面。默认只给掩码，复制/查看各要一次显式动作。
  */
 export const WORKBUDDY_DEVICE_SDK_PATH = '/plugins/dsh-connect-workbuddy/device-sdk'
 
-/** Which SDK action a POST means. */
-export type WorkBuddyDeviceSdkAction = 'refresh' | 'reveal'
-
-/** Query parameter selecting it. */
+/** Query parameter selecting the POST action. */
 export const WORKBUDDY_DEVICE_SDK_ACTION_PARAM = 'action'
 
 /** The OAuth session steps. */
@@ -199,15 +216,16 @@ export function oauthActionOf(url: string): WorkBuddyOAuthAction | undefined {
   return value === 'start' || value === 'poll' ? value : undefined
 }
 
-/** The pool batch actions. `remove` is per-account and never batch-wide. */
-export type WorkBuddyPoolAction = 'checkin' | 'test' | 'remove'
+/** The pool batch actions. `remove` is per-account and never batch-wide; the two growth actions are manual equivalents of the opt-in background jobs (issue #286). */
+export type WorkBuddyPoolAction = 'checkin' | 'test' | 'remove' | 'growth-redeem' | 'growth-activity'
 
 /** Read the pool action off a request URL; unknown/absent means undefined. */
 export function poolActionOf(url: string): WorkBuddyPoolAction | undefined {
   const at = url.indexOf('?')
   if (at === -1) return undefined
   const value = new URLSearchParams(url.slice(at + 1)).get(WORKBUDDY_POOL_ACTION_PARAM)
-  return value === 'checkin' || value === 'test' || value === 'remove' ? value : undefined
+  return value === 'checkin' || value === 'test' || value === 'remove'
+    || value === 'growth-redeem' || value === 'growth-activity' ? value : undefined
 }
 
 /** Query parameter naming ONE pool account a per-row request addresses. */
@@ -517,7 +535,7 @@ const REGION_MAP_FOREIGN_KEYS: ReadonlySet<string> = new Set([
   'authFile', 'accountId', 'accounts', 'regions', 'cliBridge',
   // One region slot's fields.
   'enabled', 'showCreditsInMainUi', 'creditPosition', 'lastCatalog',
-  'enabledModelIds', 'imageModelIds', 'imageToolEnabled', 'offModelIds',
+  'enabledModelIds', 'imageModelIds', 'imageToolEnabled', 'preferredImageModel', 'offModelIds',
   'contextBudgets', 'defaultThinkingEfforts', 'pool',
 ])
 
@@ -565,6 +583,7 @@ function slotConfigWeight(slot: Record<string, unknown>): number {
   if (slot['enabled'] === false) weight += 1
   if (slot['showCreditsInMainUi'] === false) weight += 1
   if (slot['imageToolEnabled'] === true) weight += 1
+  if (typeof slot['preferredImageModel'] === 'string' && slot['preferredImageModel'] !== '') weight += 1
   return weight
 }
 
@@ -915,6 +934,44 @@ export function regionPreferredVideoModelsOf(
 }
 
 /**
+ * The text-to-image model this region generates with (issue #241), or `''`.
+ *
+ * Empty means "no choice" — the tool then takes the catalog's first model for the
+ * tag, which is the exact behaviour a config written before this field existed
+ * had. Deliberately NOT defaulted to the watermark-free model here: that model
+ * costs roughly twice as much per image and caps the size at ~1 MP, so choosing
+ * it is a spending decision the user makes in the card, not one a schema
+ * default can make on their behalf.
+ *
+ * A stale id is tolerated the same way `regionPreferredVideoModelsOf` tolerates
+ * one: the catalog can change, and the tool falls back to the group's first
+ * model rather than failing a generation over a remembered choice.
+ */
+export function regionPreferredImageModelOf(value: unknown, region: WorkBuddyWebRegion): string {
+  const raw = regionSlotOf(value, region)['preferredImageModel']
+  return typeof raw === 'string' ? raw : ''
+}
+
+/**
+ * Build the next `regions` settings value for this region's image model choice.
+ *
+ * `modelId` of `undefined` or `''` CLEARS the choice, which is why this is a
+ * three-state write rather than a boolean: the card's picker has a "follow the
+ * catalog" row, and an empty string is what makes that row mean "no opinion"
+ * again.
+ */
+export function nextRegionPreferredImageModel(
+  value: unknown,
+  region: WorkBuddyWebRegion,
+  modelId: string | undefined,
+): Record<string, unknown> {
+  return nextRegionSlots(regionsMapOf(value), region, {
+    ...regionSlotOf(value, region),
+    preferredImageModel: modelId === undefined ? '' : modelId,
+  })
+}
+
+/**
  * Build the next `regions` settings value for one pinned video model.
  *
  * `modelId` of `undefined` or `''` CLEARS that tag's pin, which is why this is
@@ -1022,6 +1079,62 @@ export function regionNewModelsShownOf(value: unknown, region: WorkBuddyWebRegio
 }
 
 /**
+ * Build the next `regions` settings value for the scheduled price refresh.
+ *
+ * Same merge rule as everything else here: ONLY the target region's two fields
+ * change, so the directory, the model selection, the credit switches and the
+ * sibling region all survive the write.
+ *
+ * `undefined` means "leave this field alone" rather than "write absent", because
+ * the two controls are separate clicks: toggling the switch must not also
+ * rewrite the interval, and vice versa.
+ */
+export function nextRegionMultiplierRefresh(
+  value: unknown,
+  region: WorkBuddyWebRegion,
+  patch: { autoRefreshMultipliers?: boolean, multiplierRefreshHours?: number },
+): Record<string, unknown> {
+  return nextRegionSlots(regionsMapOf(value), region, {
+    ...regionSlotOf(value, region),
+    ...patch.autoRefreshMultipliers === undefined
+      ? {}
+      : { autoRefreshMultipliers: patch.autoRefreshMultipliers },
+    ...patch.multiplierRefreshHours === undefined
+      ? {}
+      : { multiplierRefreshHours: patch.multiplierRefreshHours },
+  })
+}
+
+/**
+ * Whether this region runs the scheduled price refresh: OFF only when the user
+ * explicitly turned it off.
+ *
+ * OPT-OUT (`!== false`), matching the schema's `default(true)`, and matching
+ * `regionCreditsShownOf`. The asymmetry with the spending switches next to it is
+ * deliberate: this feature reads a public price list with a GET that costs
+ * nothing, and its whole value is that it runs before the user notices a stale
+ * number. Defaulting it off would mean nobody who never opened the card ever got
+ * it, which is the population that most needs the prices kept current.
+ */
+export function regionMultiplierRefreshOf(value: unknown, region: WorkBuddyWebRegion): boolean {
+  return regionSlotOf(value, region)['autoRefreshMultipliers'] !== false
+}
+
+/**
+ * Read the stored interval in hours, or `undefined` when nothing is stored.
+ *
+ * `undefined` rather than a default on purpose: the caller knows what the
+ * offered set is (`WORKBUDDY_MULTIPLIER_REFRESH_HOURS`), and this module is
+ * the node-free bridge — it must not own a policy value the Host also declares.
+ * A non-numeric stored value is treated as "nothing stored" for the same
+ * reason: it is a hand edit, not a choice.
+ */
+export function regionMultiplierRefreshHoursOf(value: unknown, region: WorkBuddyWebRegion): number | undefined {
+  const raw = regionSlotOf(value, region)['multiplierRefreshHours']
+  return typeof raw === 'number' ? raw : undefined
+}
+
+/**
  * Build the next `regions` settings value for the image-tool opt-in.
  *
  * Same merge rule: ONLY the target region's flag changes, so the directory,
@@ -1071,6 +1184,21 @@ export interface WorkBuddyWebCredits {
   expiringSoon: number
   /** When the nearest package expires, in ms. */
   nearestExpiryMs?: number
+  /**
+   * Unspent MONTHLY allowance a cycle reset will erase within three days
+   * (issue #346).
+   *
+   * Deliberately separate from `expiringSoon`, and the banner adds the two:
+   * the upstream facts differ (a gift expires, a cycle resets) but the loss is
+   * identical, and the ranking already treats a reset as a deadline. Absent
+   * when nothing monthly is at risk — never a `0` asserting that about an
+   * account whose balance was not read.
+   */
+  resettingSoon?: number
+  /** When the soonest of those resets happens, in ms. */
+  nearestResetMs?: number
+  /** Soonest one-off expiry however far out, for the hover-only lookup (#352). */
+  nextExpiry?: { amount: number, atMs: number }
 }
 
 /** Daily check-in state rendered below total remaining credits. */
@@ -1114,9 +1242,15 @@ export interface WorkBuddyWebRecovery {
  *
  * Deliberately its own shape, not a subset of {@link WorkBuddyWebModel}: a
  * media entry carries `id`/`name`/`tags` and NOTHING else upstream (no price,
- * no context window), and it is never editable — the card has no media
- * checkbox, because each tag group holds exactly one model today and a
- * one-option picker is a fake choice.
+ * no context window, no capability flag). The card never carries a media
+ * CHECKBOX — there is nothing per-model to switch on.
+ *
+ * The image rows are still a read-only ROSTER, but the text-to-image choice is
+ * now a real picker (issue #241): the catalog lists one model while a second,
+ * watermark-free one exists outside it, so that group genuinely has two choices.
+ * The video rows have been pinnable per mode for longer. Neither is "editing the
+ * model list" — the roster answers "what can this region draw", the pickers
+ * answer "which one this region uses".
  */
 export interface WorkBuddyWebMediaModel {
   id: string
@@ -1270,6 +1404,40 @@ export interface WorkBuddyWebAccountCredit {
   selected: boolean
   credits?: number
   /**
+   * Of the balance above, how much lapses within three days (issue #263).
+   *
+   * A subset of `credits`, never a separate pot — same rule as the card's
+   * `WorkBuddyWebCredits.expiringSoon`. Absent together with `credits`: an
+   * unreadable balance has no lapse figure to speak of, and `0` would claim
+   * "nothing is about to be lost" about an account nobody measured.
+   */
+  expiringSoon?: number
+  /**
+   * When the nearest of those packages expires, in ms (issue #263).
+   *
+   * Carried for the row's hover text only. The row itself shows the AMOUNT,
+   * because 5.20.22 removed the bare date line from the pool table: a date
+   * nobody can act on is one more thing to read, while "40 credits lapse"
+   * says what is at stake. The exact instant still answers "how long do I
+   * have" on hover, where it costs no reading.
+   */
+  nearestExpiryMs?: number
+  /**
+   * Unspent MONTHLY allowance a cycle reset will erase within three days
+   * (issue #346).
+   *
+   * The companion of `expiringSoon`, and the reason the two are carried apart:
+   * the pool RANKS by a monthly reset as a deadline (#344) but the rows only
+   * warned about one-off expiry, so an account could be promoted to first
+   * place BECAUSE its monthly allowance was about to be erased while its row
+   * said nothing was lapsing. The surfaces sum the two; nothing else changes.
+   */
+  resettingSoon?: number
+  /** When the soonest monthly reset happens, in ms (issue #346). */
+  nearestResetMs?: number
+  /** Soonest one-off expiry however far out, for the hover-only lookup (#352). */
+  nextExpiry?: { amount: number, atMs: number }
+  /**
    * Why this account cannot serve right now, or absent when nothing is wrong
    * (or nothing has been measured yet).
    *
@@ -1311,6 +1479,70 @@ export interface WorkBuddyWebSearchPath {
  * The card uses this to read and write the matching per-region model slot.
  */
 export type WorkBuddyWebRegion = 'cn' | 'global'
+
+/**
+ * This region's model directory is a PARTIAL answer (issue #288).
+ *
+ * The international region reads two product documents that publish different
+ * rosters, and the CN region falls back to a legacy document when the modern
+ * one stops answering. Either way a refused read is answered from the other
+ * document — and the answer is missing rows the upstream does publish.
+ *
+ * The card needs this to tell TWO apart that look identical on screen:
+ *
+ *   - "the directory only has one model" (the user's own selection), and
+ *   - "the directory could not be read, so this is what survived" (a rate
+ *     limit, a transport error).
+ *
+ * Without it the second case was silent, and the user could not tell that the
+ * list they were looking at was a fallback rather than the upstream's offer.
+ */
+export interface WorkBuddyWebCatalogDegradation {
+  /** The document that was NOT read. */
+  missing: 'app' | 'cli' | 'legacy'
+  /** The document the answer came from instead. */
+  used: 'app' | 'cli' | 'legacy'
+  /**
+   * The upstream's own words about the failure, redacted and truncated.
+   *
+   * The upstream states its recovery time in prose, so this sentence is worth
+   * showing verbatim — it is the only place the user learns when the limit
+   * lifts.
+   */
+  reason: string
+  /**
+   * The recovery time the upstream stated, in epoch ms.
+   *
+   * ABSENT means "the upstream named no time" — never "now" and never a guess.
+   */
+  resetAtMs?: number
+}
+
+/**
+ * Project the Host's degradation onto the wire shape.
+ *
+ * The upstream's body is REDACTED before it crosses to the browser, for the
+ * same reason the pool redacts it before it touches the disk: this is a raw
+ * upstream string, and a failure body that happens to carry a token-shaped
+ * fragment must not be shown on screen (see `redactUpstreamText`).
+ *
+ * The recovery time is PARSED from that body rather than carried by the
+ * upstream layer, so the parser that reads the upstream's two spellings
+ * (Chinese and English) stays the one this codebase already uses for the pool's
+ * cooldowns — a second copy of it would be a second chance to loosen it.
+ */
+export function toWebCatalogDegradation(
+  degradation: WorkBuddyCatalogDegradation,
+): WorkBuddyWebCatalogDegradation {
+  const reason = redactUpstreamText(degradation.body.trim())
+  const resetAtMs = parseUpstreamResetAt(degradation.body)
+  return {
+    missing: degradation.missing,
+    used: degradation.used,
+    reason,
+    ...resetAtMs === undefined ? {} : { resetAtMs },
+  }
+}
 
 /** The JSON document the plugin card renders. */
 export type WorkBuddyWebUsage =
@@ -1371,6 +1603,17 @@ export type WorkBuddyWebUsage =
      */
     preferredVideoModels?: Readonly<Record<string, string>>
     /**
+     * The text-to-image model this region generates with (issue #241), or `''`
+     * for "follow the catalog".
+     *
+     * Travels on the Host's answer for the same measured reason as the switches
+     * above: the picker must render the choice the TOOL will read, and the
+     * browser settings mirror is stale for this namespace. Absent reads as "no
+     * choice", never as the watermark-free model — that one costs twice as much
+     * per image, so it cannot be inferred from a missing value.
+     */
+    preferredImageModel?: string
+    /**
      * Whether the OPTIONAL CodeBuddy CLI route is mounted (tool `codebuddy_ask`
      * + command `/codebuddy`).
      *
@@ -1391,6 +1634,12 @@ export type WorkBuddyWebUsage =
      * that cannot answer must not be read as consent.
      */
     sidebarPanelEnabled?: boolean
+    /**
+     * Whether the optional WorkBuddy-backed web search provider is switched on.
+     * GLOBAL like `sidebarPanelEnabled`; absent reads as OFF, matching the
+     * schema's `default(false)`.
+     */
+    webSearchEnabled?: boolean
     /**
      * How often the card should re-read this document, in milliseconds.
      *
@@ -1458,6 +1707,17 @@ export type WorkBuddyWebUsage =
     /** The persisted account id matches no local account. */
     selectionLost?: boolean
     /**
+     * The upstream refused the credential that `resolve()` tried to refresh
+     * (issue #285). Distinct from a genuinely signed-out machine: local accounts
+     * ARE present (`accounts` is populated and the export dialog can see them),
+     * but the selected token was rejected. Without this marker the card fell
+     * into the generic signed-out branch, hid every account, and told the user
+     * "未登录" in both the settings card and the model picker.
+     */
+    credentialRejected?: boolean
+    /** Present only alongside {@link credentialRejected}. */
+    recovery?: WorkBuddyWebRecovery
+    /**
      * The vault directory exists but could not be READ (issue #199).
      *
      * A directory whose DACL excludes the current user (the issue #199 lockout:
@@ -1483,9 +1743,34 @@ export type WorkBuddyWebUsage =
      * and especially `encrypted`.
      */
     searched?: readonly WorkBuddyWebSearchPath[]
+    /**
+     * The price-refresh controls and the last run's state — ON THIS BRANCH TOO.
+     *
+     * A region nobody signed in to is exactly the one that reports
+     * `multiplierRefresh.paused === 'signed-out'`, so the field has to survive
+     * the signed-out exits; assembling it only on the signed-in path made the
+     * explanation unreachable on the document that needed it.
+     */
+    autoRefreshMultipliers?: boolean
+    multiplierRefreshHours?: number
+    multiplierRefresh?: WorkBuddyWebMultiplierRefresh
   }
   | {
     status: 'signed-in'
+    /**
+     * What this region's answered turns have cost (issue #320).
+     *
+     * `turns` counts only turns whose stream carried a figure; `unknownTurns`
+     * counts the rest, so `total` is never read as complete when it is not.
+     * Absent for a Host built before the feature — the card then shows nothing
+     * rather than a misleading zero.
+     */
+    turnCredits?: {
+      readonly total: number
+      readonly turns: number
+      readonly unknownTurns: number
+      readonly last?: number
+    }
     accountId: string
     /**
      * The account's human name, or `''` when the desktop app recorded none.
@@ -1529,6 +1814,12 @@ export type WorkBuddyWebUsage =
      */
     preferredVideoModels?: Readonly<Record<string, string>>
     /**
+     * The text-to-image model this region generates with; see the signed-out
+     * variant for why this travels on the Host's answer and why an absent value
+     * must read as "no choice" rather than the watermark-free model.
+     */
+    preferredImageModel?: string
+    /**
      * Whether the OPTIONAL CodeBuddy CLI route is mounted (tool `codebuddy_ask`
      * + command `/codebuddy`).
      *
@@ -1549,6 +1840,12 @@ export type WorkBuddyWebUsage =
      * that cannot answer must not be read as consent.
      */
     sidebarPanelEnabled?: boolean
+    /**
+     * Whether the optional WorkBuddy-backed web search provider is switched on.
+     * GLOBAL like `sidebarPanelEnabled`; absent reads as OFF, matching the
+     * schema's `default(false)`.
+     */
+    webSearchEnabled?: boolean
     /**
      * How often the card should re-read this document, in milliseconds.
      *
@@ -1610,6 +1907,30 @@ export type WorkBuddyWebUsage =
      * level in it. Absent means "not measured right now" — never "normal".
      */
     busyLevels?: Readonly<Record<string, WorkBuddyBusyLevel>>
+    /**
+     * Whether this region re-reads the upstream prices on a timer (opt-out).
+     *
+     * On the Host's answer rather than the browser settings mirror for the same
+     * measured reason as `showCreditsInMainUi`: on affected deployments that
+     * mirror never picks up this plugin's writes, so a checkbox reading it kept
+     * rendering the old state after a write that had landed.
+     */
+    autoRefreshMultipliers?: boolean
+    /**
+     * How often that refresh runs, in hours: 1, 3, 6, 12 or 24.
+     *
+     * Sent rather than resolved so the dropdown can show the stored choice;
+     * absent reads as the 6-hour default.
+     */
+    multiplierRefreshHours?: number
+    /**
+     * What the last price refresh did, when the feature is on and has run.
+     *
+     * ABSENT means "nothing to report" (never ran since this process started, or
+     * the switch is off), which is different from a run that changed nothing —
+     * the card renders those two differently.
+     */
+    multiplierRefresh?: WorkBuddyWebMultiplierRefresh
     /** WHERE this region's readout sits (issue #62); absent means `composer`. */
     creditPosition?: WorkBuddyCreditPosition
     source?: 'desktop' | 'dsh'
@@ -1620,6 +1941,15 @@ export type WorkBuddyWebUsage =
     models: readonly WorkBuddyWebModel[]
     enabledModelIds: readonly string[]
     imageModelIds: readonly string[]
+    /**
+     * This region's model directory is a PARTIAL answer (issue #288).
+     *
+     * ABSENT means "the directory is the upstream's whole offer" — the two
+     * states are different facts and the card says different things about
+     * them, so the field is absent rather than false when there is nothing to
+     * report.
+     */
+    catalogDegraded?: WorkBuddyWebCatalogDegradation
     /**
      * Model ids whose `off` thinking level is offered (issue #34): the saved
      * selection, seeded from the built-in rule the first time it is read.
@@ -1707,7 +2037,22 @@ export type WorkBuddyWebUsage =
      */
     contextBudgets?: Record<string, number>
   }
-  | { status: 'error'; message: string }
+  | {
+    status: 'error'
+    message: string
+    /**
+     * The price-refresh controls and the last run's state.
+     *
+     * NARROWED TO THE CONTROLS, not the status: a region that never loaded has
+     * nothing to report about a run, but the SWITCH still belongs to the user's
+     * saved configuration and must be editable — otherwise a failed usage read
+     * leaves the feature un-togglable for as long as the failure lasts. The
+     * card keys the whole schedule block on `autoRefreshMultipliers` being
+     * present, so omitting the run state is what keeps that block honest here.
+     */
+    autoRefreshMultipliers?: boolean
+    multiplierRefreshHours?: number
+  }
 
 /**
  * Outcome vocabulary of one model probe, shared by the Host and the card.
@@ -1750,6 +2095,8 @@ export type WorkBuddyWebProbeOutcome =
    * accounts that cannot change a byte of their prompt (issues #87–#90).
    */
   | 'channel-rejected'
+  /** `11102 service info not found`: the tested model id is retired upstream (#379). */
+  | 'model-not-found'
   | 'unavailable'
   | 'not-found'
   | 'failed'
@@ -1841,6 +2188,8 @@ export type WorkBuddyWebPoolExclusion =
    * refusal, another account can serve and this one should be benched.
    */
   | 'account-restricted'
+  /** Known balance below the user's credit safety line (#376). */
+  | 'below-credit-floor'
   | 'not-found'
   | 'unavailable'
   | 'failed'
@@ -1888,6 +2237,16 @@ export interface WorkBuddyWebPoolAccount {
   expiringSoon?: number
   /** When the nearest package expires, in ms. */
   nearestExpiryMs?: number
+  /**
+   * Unspent monthly allowance a cycle reset erases within 3 days (issue #346).
+   *
+   * Same pairing rule as `expiringSoon`: present only with a real balance read.
+   */
+  resettingSoon?: number
+  /** When the soonest monthly reset happens, in ms. */
+  nearestResetMs?: number
+  /** Soonest one-off expiry however far out, for the hover-only lookup (#352). */
+  nextExpiry?: { amount: number, atMs: number }
   /**
    * The last test of this account's target model, absent when never tested.
    *
@@ -1949,6 +2308,16 @@ export interface WorkBuddyWebPoolAccount {
    */
   checkedInToday?: boolean
   /**
+   * Whether this account's streak tiers were redeemed/settled today (issue #286).
+   * ABSENT means the growth job has not covered this account today.
+   */
+  growthRedeemedToday?: boolean
+  /**
+   * Whether this account was lit "active today" by the job (issue #286).
+   * ABSENT means the growth job has not covered this account today.
+   */
+  growthActiveToday?: boolean
+  /**
    * Promotional benefits this account can STILL claim (issue #79).
    *
    * Never carries a claimed or lapsed campaign: the issue's rule is that those
@@ -1965,8 +2334,15 @@ export interface WorkBuddyWebPoolAccount {
    * beside the row it applies to rather than implying one model for the table.
    */
   testModelId?: string
-  /** Where this row's test target came from (see {@link WorkBuddyWebPool.targetModelSource}). */
-  testModelSource?: 'preferred' | 'free' | 'none' | 'stale'
+  /**
+   * Where this row's test target came from (see {@link WorkBuddyWebPool.targetModelSource}).
+   *
+   * Spelled out rather than importing `WorkBuddyPoolTargetSource` because this
+   * module is types-only and must not pull the pool's runtime code into the
+   * client bundle. Keep it in step: `observed` is issue #330's "no preference
+   * saved, so this is the model the region actually used".
+   */
+  testModelSource?: 'preferred' | 'free' | 'none' | 'stale' | 'observed'
   /** This row's saved override that the region no longer offers. */
   staleTestModelId?: string
 }
@@ -1998,8 +2374,78 @@ export interface WorkBuddyWebAutoCheckinToday {
   /** Why the last attempt failed, when it did. */
   lastError?: string
 }
+/**
+ * Today's progress for one growth background job (issue #286).
+ *
+ * Deliberately NOT the check-in shape: growth has no retry/backoff semantics.
+ * An account attempted today is settled whether it redeemed, was already done,
+ * or was unreachable, so there is no `pending`/`lastError` to show — just a
+ * stable "已兑换 / 已点亮 X / Y" count the user asked for.
+ */
+export interface WorkBuddyWebGrowthToday {
+  /** Accounts settled today (attempted, redeemed, or already done). */
+  done: number
+  /** Accounts in scope today — the real pool member count. */
+  total: number
+}
+
+/**
+ * What the background PRICE refresh last did for one region.
+ *
+ * COUNTS AND A TIMESTAMP rather than a sentence, for the same reason as the two
+ * summaries above: both locales render it, and the card decides where it goes.
+ *
+ * `changed` is the number of saved rows this attempt actually rewrote — `0` is a
+ * real, useful answer ("the prices were already current"), and the card says so
+ * rather than leaving the user wondering whether the job ran at all.
+ *
+ * `degraded` marks a PARTIAL upstream answer (issue #288): one product document
+ * was refused and the other replied, so rows the refused document published were
+ * not repriced. The refresh still applies what it could — a partial price table
+ * beats a stale one — but the card must not call that "refreshed".
+ *
+ * Absent from the usage document altogether means "never ran since this process
+ * started", which is different from `changed: 0`.
+ */
+export interface WorkBuddyWebMultiplierRefresh {
+  /**
+   * When the last attempt finished, in epoch ms.
+   *
+   * ABSENT for a region that has deliberately never run — see {@link paused}.
+   * The two are different facts and the card renders them differently, so the
+   * field is absent rather than a fabricated `0` (which a clock would render as
+   * 1970 and read as a real attempt that failed).
+   */
+  lastAttemptAtMs?: number
+  /** Saved rows this attempt repriced (multiplier and/or promotions). */
+  changed: number
+  /** The upstream answer was partial; some rows could not be repriced. */
+  degraded: boolean
+  /** Why the last attempt failed, when it did. */
+  lastError?: string
+  /**
+   * A 429 named a time, and the runner will not try before it.
+   *
+   * ABSOLUTE rather than a countdown: the card renders it as a clock time, so
+   * the line stays true without the card running a clock of its own (and without
+   * a re-render every minute to keep a countdown honest).
+   */
+  rateLimitedUntilMs?: number
+  /**
+   * The tick declined to run because nobody is signed in.
+   *
+   * NOT an error, and the type says so by being a separate field from
+   * `lastError`: a region the user does not use carries `enabled: true` by
+   * default, so reporting the missing credential as a failure painted a red line
+   * on a region that was simply idle.
+   */
+  paused?: 'signed-out'
+}
+
 export interface WorkBuddyWebPool {
   enabled: boolean
+  /** Credit safety line (#376); absent/0 means the feature is off. */
+  creditFloor?: number
   /**
    * Whether this region offers the daily check-in at all.
    *
@@ -2016,6 +2462,10 @@ export interface WorkBuddyWebPool {
    * runner happens to be doing with the previous value.
    */
   autoCheckin?: boolean
+  /** Auto-redeem claimable growth-tiers (issue #286). Absent means OFF. */
+  growthRedeem?: boolean
+  /** Auto-light "active today" via ACP (issue #286). Absent means OFF. */
+  growthActivity?: boolean
   /**
    * What the automatic check-in has done today, when it is switched on.
    *
@@ -2026,6 +2476,10 @@ export interface WorkBuddyWebPool {
    * settled, and asking it to guess is how the count would drift from the truth.
    */
   autoCheckinToday?: WorkBuddyWebAutoCheckinToday
+  /** Today's streak-redeem progress, when that switch is on and the job ran. */
+  growthRedeemToday?: WorkBuddyWebGrowthToday
+  /** Today's active-today progress, when that switch is on and the job ran. */
+  growthActivityToday?: WorkBuddyWebGrowthToday
   /** The model a test would use right now; absent when none can be resolved. */
   targetModelId?: string
   /**
@@ -2047,8 +2501,12 @@ export interface WorkBuddyWebPool {
    * Where the target came from. `'stale'` means the SAVED id is no longer in
    * the catalog — a distinct state from `'none'` (no free model exists),
    * because the two need opposite advice.
+   *
+   * `'observed'` means no preference was saved, so the target is the model this
+   * region's last chat request actually used (issue #330). The card shows it so
+   * a row's 可用 verdict can be read as being about the model in use.
    */
-  targetModelSource: 'preferred' | 'free' | 'none' | 'stale'
+  targetModelSource: 'preferred' | 'free' | 'none' | 'stale' | 'observed'
   /** The account ids the user has checked into this region's pool. */
   memberAccountIds?: readonly string[]
   /**

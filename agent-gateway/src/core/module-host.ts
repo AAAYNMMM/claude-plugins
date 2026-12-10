@@ -10,18 +10,19 @@ import type {
   RouteConfig,
 } from './types.ts'
 import { WorkBuddyModule } from '../modules/workbuddy/index.ts'
-import { AntigravityModule } from '../modules/antigravity/index.ts'
+// [WB-ONLY] 反重力 (Antigravity/Gemini) 模块不注册：仅启用 WorkBuddy 桥接与直连透传支撑模块。
+// import { AntigravityModule } from '../modules/antigravity/index.ts'
 import { PassthroughModule } from '../modules/passthrough/index.ts'
 
 export class ModuleHost {
   private modules = new Map<string, GatewayModule>()
   private wbModule = new WorkBuddyModule()
-  private agyModule = new AntigravityModule()
+  // [WB-ONLY] private agyModule = new AntigravityModule()
   private passModule = new PassthroughModule()
 
   constructor() {
     this.register(this.wbModule)
-    this.register(this.agyModule)
+    // [WB-ONLY] this.register(this.agyModule)
     this.register(this.passModule)
   }
 
@@ -37,8 +38,9 @@ export class ModuleHost {
     return this.wbModule
   }
 
+  /** [WB-ONLY] 反重力模块已禁用，此访问器保留仅为类型兼容，调用会明确报错。 */
   getAntigravityModule(): AntigravityModule {
-    return this.agyModule
+    throw new Error('Antigravity 模块已按用户要求禁用（仅启用 WorkBuddy）')
   }
 
   getPassthroughModule(): PassthroughModule {

@@ -26,7 +26,9 @@
  */
 
 import type { WorkBuddyModelInfo } from './catalog.ts'
+import { monthlyAtRiskOf } from './credit-timing.ts'
 import type { WorkBuddyProbeOutcome } from './probe.ts'
+import type { WorkBuddyCreditPackage } from './upstream.ts'
 
 /**
  * Which of the pool's writers produced a measurement.
@@ -94,10 +96,12 @@ export interface WorkBuddyPoolProbe {
    */
   source?: WorkBuddyPoolProbeSource
   /**
-   * When this account may be usable again, when the upstream stated a time.
+   * The upstream's reset timestamp, interpreted according to the outcome.
    *
    * Present for a `rate-limited` outcome whose failure body carried a reset
    * sentence, and for an `out-of-credit` outcome with a known quota refresh.
+   * For credit exhaustion this is package metadata, not a minimum wait or
+   * proof of replenishment; later positive balance evidence clears the failure.
    * ABSENT when the upstream named no time — that absence is meaningful and
    * must never be turned into a locally invented countdown.
    */
@@ -164,10 +168,24 @@ export interface WorkBuddyPoolProbe {
 /** One account's live credit situation, as the pool ranks it. */
 export interface WorkBuddyPoolCredits {
   total: number
-  /** Credits expiring within the card's "soon" window (3 days). */
+  /** One-off credits expiring within the card's "soon" window (3 days). */
   expiringSoon: number
-  /** When the nearest package expires, if any does. */
+  /** When the nearest one-off package expires, if any does. */
   nearestExpiryMs?: number
+  /**
+   * Unspent monthly allowance a reset erases within the same window
+   * (issue #346).
+   *
+   * What the pool RANKS by since #344, stated as a number the card can warn
+   * with. Absent when nothing monthly is at risk. The ranking still
+   * re-evaluates this from `packages` at selection time rather than trusting
+   * the value here, because it must not depend on how fresh the read is.
+   */
+  resettingSoon?: number
+  /** When the soonest monthly reset happens, in ms. */
+  nearestResetMs?: number
+  /** Raw package deadlines: a monthly reset can pass while the snapshot is still fresh. */
+  packages?: readonly Pick<WorkBuddyCreditPackage, 'monthly' | 'remain' | 'refreshAtMs'>[]
 }
 
 /**
@@ -204,6 +222,14 @@ export type WorkBuddyPoolExclusion =
    * re-authenticates or appeals successfully.
    */
   | 'account-restricted'
+  /**
+   * A known balance is below the user's configured credit safety line (#376).
+   * Unlike `out-of-credit` this is a PROACTIVE exclusion: the account still has
+   * credits, but spending them would drain it to the point the upstream sends
+   * the user an SMS. Only set when the floor is on and a balance was actually
+   * READ — an unread balance is never guessed into this verdict.
+   */
+  | 'below-credit-floor'
   | 'not-found'
   | 'unavailable'
   | 'failed'
@@ -232,6 +258,25 @@ export interface WorkBuddyPoolRanked {
  * heal itself, since nothing else re-probes an excluded member.
  */
 export const POOL_UNKNOWN_COOLDOWN_MS = 30 * 60_000
+
+/**
+ * How long a genuine TRANSPORT failure briefly benches an account (issue #337).
+ *
+ * A request that never reached the upstream (`status: 0`, `kind: server`,
+ * message `transport error: … fetch failed`) used to be dropped by
+ * `recordAccountFailure` entirely, so a pool kept picking the same account,
+ * failing over, and injecting a "switched account" notice on every turn. But
+ * naively recording it would bench the account for {@link POOL_UNKNOWN_COOLDOWN_MS}
+ * (30 minutes), because a transport failure carries no `retryAtMs` — far too
+ * long for a momentary network blip, and it could empty the pool.
+ *
+ * 60 seconds is the balance: enough to stop the immediate re-pick on the next
+ * request, short enough that a healthy account comes back quickly. This is a
+ * MITIGATION, not a cure — a conversation whose turns are more than a minute
+ * apart can still meet the same account again — so it is deliberately a small
+ * explicit value that overrides the generic 30-minute fallback.
+ */
+export const TRANSPORT_COOLDOWN_MS = 60_000
 
 /**
  * How long a MODEL-scoped throttle benches its account.
@@ -338,7 +383,9 @@ export function exclusionOf(
       // "walk every member into the same wall" behaviour issue #56 reports.
       return retryDue(probe, nowMs, MODEL_BUSY_COOLDOWN_MS) ? undefined : 'model-busy'
     case 'out-of-credit':
-      return retryDue(probe, nowMs) ? undefined : 'out-of-credit'
+      // Time alone cannot establish that check-in or purchased credits arrived.
+      // A later positive balance reading clears the recorded failure.
+      return 'out-of-credit'
     case 'policy-rejected':
       // NOT the `default` branch. A content-policy refusal is a fact about ONE
       // REQUEST, not about the account: the server refused that message's
@@ -358,6 +405,12 @@ export function exclusionOf(
       // account that has nothing wrong with it — and hide the real remedy
       // (change the prompt, not the account).
       return undefined
+    case 'model-not-found':
+      // #379: the tested MODEL id is retired upstream (11102). Every account
+      // gets it for that id, so benching them all is exactly how a dead model
+      // snapshot presented as "no available account". The remedy is to pick a
+      // live test model, not to exclude a healthy credential.
+      return undefined
     default:
       // An outcome this build does not know is treated as unusable rather than
       // as a candidate: billing through a state we cannot interpret is worse
@@ -371,11 +424,10 @@ export function exclusionOf(
 /**
  * Whether an account's cooldown has elapsed (or was never stated).
  *
- * The fallback is the ONLY thing a transient outcome relies on: `cooldownOf`
- * attaches `retryAtMs` for a rate limit or a drained quota, never for a
- * transport failure, so `atMs + POOL_UNKNOWN_COOLDOWN_MS` is what brings those
- * back. That is deliberate — the alternative is a permanent exclusion decided by
- * an event that said nothing about the account.
+ * Transient failures without a stated retry time use the local short window.
+ * Credit exhaustion is cleared by later positive balance evidence or an explicit
+ * successful pool test; ordinary chat success does not update the probe store.
+ * It does not call this helper.
  *
  * `fallbackMs` lets one outcome carry a SHORTER clock than the generic one: the
  * model-scoped throttle is upstream's own "about a minute", and applying the
@@ -392,33 +444,65 @@ function retryDue(
 }
 
 /**
+ * When an EXCLUDED account becomes a candidate again, in epoch ms.
+ *
+ * Same arithmetic as {@link retryDue} — deliberately, so the two can never
+ * disagree about when an account is back: this answers "at what instant", that
+ * one answers "is that instant past". Two separate clocks would let the card
+ * say "recovers at 14:05" while the ranking still refuses it at 14:06.
+ *
+ * `Infinity` when time cannot fix the account: a rejected token and a
+ * restricted or banned account are states a cooldown cannot repair, so they
+ * sort after everything that merely has to wait (`exclusionOf` gives them no
+ * cooldown at all — this mirrors that, rather than inventing one).
+ */
+function recoversAtOf(
+  probe: WorkBuddyPoolProbe | undefined,
+  excludedBy: WorkBuddyPoolExclusion,
+  fallbackMs: number = POOL_UNKNOWN_COOLDOWN_MS,
+): number {
+  if (probe === undefined) return Number.POSITIVE_INFINITY
+  switch (excludedBy) {
+    case 'rate-limited':
+    case 'unavailable':
+    case 'failed':
+      return probe.retryAtMs ?? probe.atMs + fallbackMs
+    case 'model-busy':
+      return probe.retryAtMs ?? probe.atMs + MODEL_BUSY_COOLDOWN_MS
+    // `out-of-credit` gets a date here even though the exclusion does not clear
+    // on the clock: `retryAtMs` for it is package metadata (when the allowance
+    // resets), which is exactly the "when might this be usable" fact the card
+    // wants to show. It does NOT become a candidate at that instant — a later
+    // positive balance read does that (`exclusionOf` says so).
+    case 'out-of-credit':
+      return probe.retryAtMs ?? Number.POSITIVE_INFINITY
+    default:
+      return Number.POSITIVE_INFINITY
+  }
+}
+
+/**
  * Rank a pool's members best-first.
  *
  * The rule, in priority order — this is the whole feature:
  *
  * 1. **Usability.** Only accounts that can be billed right now are candidates;
  *    they always outrank every excluded one.
- * 2. **Expiring credits first, soonest first.** Points about to expire are
- *    worth exactly zero after they do, so spending them before they lapse is
- *    strictly better than saving them.
- * 3. **User's manual order.** When the user has hand-ordered the pool (see
- *    `orderAccountIds`), that order breaks ties among accounts that are equal
- *    on the keys above AND below. It is the one place the user's own preference
- *    influences "who serves next": the manual picker on the card drags these
- *    ids into place, and the ranking honors the result.
- *    WHY EXPIRY STILL OUTRANKS THE MANUAL ORDER: this rule sits strictly BELOW
- *    the at-risk flag (rule #2), so an account with ANY expiring credits always
- *    beats the manual order even when the user dragged it to the bottom. That
- *    is deliberate (issue #70): a manual order that is unsaved, stale, or
- *    sloppily edited must never cause credits to lapse unspent — expiring
- *    credits are real money about to vanish, while the manual order is just a
- *    preference that might be wrong. This is not a bug, and a test pins it.
- * 4. **Largest expiring amount.** Between two accounts that both have expiring
- *    points, the one with more at risk goes first.
- * 5. **Credits, highest first.** Among accounts with nothing expiring, spend the
- *    one with the most, so a nearly-drained account is conserved.
- * 6. **Freshest credential.** Tie-break so a stale token never wins a draw.
- * 7. **Account id.** Final tie-break, making the order TOTAL: two accounts
+ * 2. **Credits at risk first.** Points that lapse within 72 hours are worth
+ *    exactly zero afterward. In automatic mode this includes personal monthly
+ *    allowance left in the current cycle (issue #344): the points lapse at
+ *    reset even though the package itself renews.
+ * 3. **User's manual order.** A matching `orderAccountIds` entry pins the pool
+ *    to manual mode. Its existing one-off expiry guard still outranks the
+ *    user's order (issue #70); monthly resets do not change manual ranking.
+ * 4. **Earliest deadline, then largest amount at risk.** Among accounts at
+ *    risk, compare the earliest deadline before comparing the amounts.
+ * 5. **Stay with the account that is already serving** — but ONLY when both
+ *    sides are at risk and their deadlines are the SAME instant (issue #347).
+ * 6. **Credits, highest first.** When those keys tie, spend the account with
+ *    the larger total balance, conserving the nearly drained one.
+ * 7. **Freshest credential.** Tie-break so a stale token never wins a draw.
+ * 8. **Account id.** Final tie-break, making the order TOTAL: two accounts
  *    equal on every ranking key would otherwise keep the caller's array order,
  *    so the same pool could rotate differently between two runs.
  *
@@ -444,14 +528,66 @@ function retryDue(
  * card can explain why each is out; they differ from candidates by
  * `excludedBy` being set on them, never by being silently dropped.
  *
+ * WHY THE INCUMBENT KEY EXISTS AT ALL (issue #347). Keys 4 and 6 disagree about
+ * what is stable. "Earliest deadline" is stable — a deadline does not move —
+ * but it TIES whenever two accounts lapse at the same instant, and key 6 then
+ * compares a number that the pool itself is changing on every request: whoever
+ * serves spends points, so the same two accounts alternate with the balance as
+ * the pendulum. That was rare while only one-off packages could tie, because
+ * two gifts expiring at the exact same second is unusual. #344 made it the
+ * common case: personal monthly allowances reset on calendar boundaries, so a
+ * pool of same-plan accounts ties on nearly every refresh.
+ *
+ * The key is deliberately narrow, so it cannot cost anything the other keys
+ * are for:
+ *
+ * - it runs ONLY between two at-risk accounts whose deadlines are EQUAL. When
+ *   one lapses later, key 4 still decides, which is #344's whole point;
+ * - it does not fire at all without an incumbent, so `rankPool` stays a pure
+ *   function of its inputs and every existing caller keeps its behaviour;
+ * - it sits BEFORE the manual order (key 3), because a manual order only pins
+ *   accounts that are equal on usability and the at-risk flag, and two accounts
+ *   lapsing at the same instant are interchangeable by construction — spending
+ *   either loses nothing the other would have kept.
+ *
+ * Spending either half of a tie is worth exactly the same, so "who is already
+ * being billed" is the only key here that serves a purpose; the balance
+ * comparison serves none and costs a re-prefill on every switch (the upstream's
+ * prefix cache is per account — see issue #276).
+ *
  * Pure and total: the same input always yields the same order, and it never
  * throws on missing data (an account with no credits is ranked as 0, not
  * crashed on).
  */
+/**
+ * The credit safety line (issue #376): a KNOWN balance below `floor` is excluded
+ * proactively, so the account is not drained to the point the upstream SMSs the
+ * user. Two guards keep this from over-reaching:
+ *
+ *   - `floor <= 0` means the feature is OFF — no one is excluded.
+ *   - `member.credits === undefined` means the balance was NOT READ; a read
+ *     failure must never be guessed into an exclusion (the same rule that keeps
+ *     a stale probe from benching a healthy account).
+ *
+ * A zero-balance account with a floor set IS excluded — setting the floor is an
+ * explicit choice to spend above it, so the free-model exception (#368) no longer
+ * applies by the user's own decision.
+ */
+export function creditFloorExclusion(
+  member: WorkBuddyPoolMember,
+  creditFloor: number,
+): WorkBuddyPoolExclusion | undefined {
+  if (creditFloor <= 0) return undefined
+  if (member.credits === undefined) return undefined
+  return member.credits.total < creditFloor ? 'below-credit-floor' : undefined
+}
+
 export function rankPool(
   members: readonly WorkBuddyPoolMember[],
   nowMs: number,
   orderAccountIds?: readonly string[],
+  incumbentAccountId?: string,
+  creditFloor = 0,
 ): WorkBuddyPoolRanked[] {
   // The user's manual order, as a position lookup so missing ids (and accounts
   // never listed) map consistently to "sorted last". Position 0 is "first".
@@ -461,8 +597,44 @@ export function rankPool(
   for (const [index, id] of (orderAccountIds ?? []).entries()) {
     if (!order.has(id)) order.set(id, index)
   }
+  // Saved order can include unchecked or signed-out ids. Only an order that
+  // actually affects a pool member counts as manual.
+  const automatic = !members.some(member => order.has(member.account.id))
   const rows = members.map(member => {
-    const excludedBy = exclusionOf(member.probe, nowMs)
+    // A zero balance does not rule out free models. Keep this verdict identical
+    // to the panel and shortfall explanation: only a recorded failure excludes.
+    // The safety line is an ADDITIONAL, in-memory exclusion: it never writes a
+    // probe or vault state, so a daily reset (balance rises above the floor)
+    // clears it on the next snapshot with no local bookkeeping (#376).
+    const excludedBy = exclusionOf(member.probe, nowMs) ?? creditFloorExclusion(member, creditFloor)
+    let atRiskAmount = member.credits?.expiringSoon ?? 0
+    let firstDeadline = atRiskAmount > 0
+      ? member.credits?.nearestExpiryMs ?? Number.POSITIVE_INFINITY
+      : Number.POSITIVE_INFINITY
+    // Enterprise quota uses the same package shape for display, but is not a
+    // personal monthly allowance. Leave it and the order of excluded rows alone.
+    if (automatic && excludedBy === undefined) {
+      // Re-evaluated at selection time, not trusted from the billing read: a
+      // cached cycle can enter (or pass) the window without a new read. The
+      // window rule itself lives in `credit-timing.ts` so the surfaces that
+      // WARN about a reset cannot disagree with the ranking that ACTS on it
+      // (issue #346) — one rule, two readers.
+      //
+      // The enterprise exclusion is passed INTO the rule rather than kept as a
+      // condition here: the pool row used to have its own copy of this call
+      // without the flag, and an enterprise account whose quota reset inside
+      // the window was announced as "500 credits lost" on a row the ranking
+      // deliberately would not promote. One flag, one place.
+      const monthly = monthlyAtRiskOf(
+        member.credits?.packages,
+        nowMs,
+        member.account.enterprise === true,
+      )
+      atRiskAmount += monthly.amount
+      if (monthly.earliestMs !== undefined) {
+        firstDeadline = Math.min(firstDeadline, monthly.earliestMs)
+      }
+    }
     return {
       account: member.account,
       score: scoreOf(member),
@@ -471,21 +643,55 @@ export function rankPool(
       _usable: excludedBy === undefined,
       // The user's manual order position; Infinity = not listed = sorted last.
       _order: order.get(member.account.id) ?? Number.POSITIVE_INFINITY,
-      // Whether ANYTHING lapses within the window, and how much.
-      //
-      // `expiringSoon` is the amount (credits); `nearestExpiryMs` is a
-      // timestamp. Comparing them directly would be a units error, so they
-      // stay two separate keys: `_expiring` now means "has something at risk"
-      // (the old key reused the name for the raw timestamp, which is why the
-      // amount was never consultable at all).
-      _atRisk: (member.credits?.expiringSoon ?? 0) > 0,
-      _expiringAmount: member.credits?.expiringSoon ?? 0,
-      _expiring: member.credits?.nearestExpiryMs ?? Number.POSITIVE_INFINITY,
+      // Keep amount and timestamp separate: the earliest deadline comes first,
+      // regardless of how many credits it puts at risk.
+      _atRisk: atRiskAmount > 0,
+      _expiringAmount: atRiskAmount,
+      _expiring: firstDeadline,
+      // Whether this row is the account currently being billed (issue #347).
+      // Only ever read to break a tie between two at-risk rows with the SAME
+      // deadline — see the ranking doc above for why that narrow a scope.
+      _incumbent: incumbentAccountId !== undefined && member.account.id === incumbentAccountId,
       _tokenExpiresAtMs: member.tokenExpiresAtMs ?? 0,
+      // When this account becomes a candidate again (issue #240).
+      //
+      // Only meaningful for EXCLUDED rows, and only as a DISPLAY order among
+      // them: it is computed here so the card can list "the one that comes back
+      // soonest" first, which is the half of the reporter's rule 2 that the
+      // ranking can honestly answer. It deliberately does not change who
+      // SERVES: an excluded row is not a candidate at any position, and when
+      // its cooldown elapses `exclusionOf` drops the exclusion and the ordinary
+      // credit keys decide — so "prefer the account that recovers first" is
+      // expressed as "it is at the top of the table and explains why", not as a
+      // sticky preference.
+      //
+      // Infinity for a candidate and for an account with no stated recovery
+      // time: `undefined` here means "nobody can say", and inventing a number
+      // would put an account in a position the plugin cannot justify.
+      _recoversAt: excludedBy === undefined ? Number.POSITIVE_INFINITY : recoversAtOf(member.probe, excludedBy),
     }
   })
   rows.sort((left, right) => {
     if (left._usable !== right._usable) return left._usable ? -1 : 1
+    // Among two EXCLUDED accounts: whichever recovers soonest goes first, then
+    // the richer one (issue #240).
+    //
+    // This only ever orders rows that cannot serve — `pickAccount` and the
+    // failover loop skip every `excludedBy !== undefined` row before reading
+    // its position — so it changes the TABLE, not who is billed. That is the
+    // honest scope: the reporter's "prefer the account with the shortest
+    // remaining cooldown" cannot mean "bill it", because a cooling account
+    // refuses by definition. What it can mean is that the account about to come
+    // back is the one at the top of the list, saying so, instead of being
+    // buried wherever the credit keys left it.
+    //
+    // Above `_order` deliberately: a manual rank on a row that cannot serve
+    // conveys nothing, and the user's complaint is precisely that they had to
+    // hand-sort to get a sensible order. Usable rows are unaffected — both
+    // sides carry `Infinity` there and the branch never runs.
+    if (!left._usable && !right._usable && left._recoversAt !== right._recoversAt) {
+      return left._recoversAt - right._recoversAt
+    }
     // Expiring credits before anything else among usable accounts (issue #70).
     if (left._atRisk !== right._atRisk) return left._atRisk ? -1 : 1
     // The user's manual order, only among accounts equal on usability & the
@@ -494,6 +700,25 @@ export function rankPool(
     // Both at risk: whichever lapses FIRST goes first.
     if (left._atRisk && right._atRisk && left._expiring !== right._expiring) {
       return left._expiring - right._expiring
+    }
+    // Both at risk, SAME instant: keep the account that is already serving
+    // (issue #347).
+    //
+    // The next key compares how much is at risk, and the pool itself moves that
+    // number: whoever serves spends points, so two accounts whose deadlines tie
+    // take turns being "the one with more at risk" and the pool flips on every
+    // refresh — measured at one switch per 5-minute window for a day, and it
+    // keeps going until both allowances are drained. Since spending either half
+    // of the tie loses exactly the same credits, the balance comparison serves
+    // no purpose here at all, while each switch costs a full re-prefill of the
+    // conversation on an upstream whose prefix cache is per account.
+    //
+    // Scoped to `_atRisk` on BOTH sides on purpose: when only one side lapses,
+    // the branch above already decided, and when neither does, nothing is being
+    // lost to a deadline and "who is serving" is not this rule's to override —
+    // swapping assets between two healthy accounts is not a loss.
+    if (left._atRisk && right._atRisk && left._incumbent !== right._incumbent) {
+      return left._incumbent ? -1 : 1
     }
     // Same expiry (or neither at risk): the larger amount at stake wins, which
     // for accounts with nothing expiring falls through to total credits.
@@ -551,13 +776,21 @@ export function effectiveMembersOf(
  *
  * A thin selector over {@link rankPool} so the winner is decided in exactly one
  * place: every caller that needs "who serves now" gets the same answer.
+ *
+ * `incumbentAccountId` is forwarded so the one caller that KNOWS who is serving
+ * (the Host, which just read it off the store) can stop the pool from flipping
+ * between two accounts whose deadlines tie — see the ranking doc and issue
+ * #347. Omitted, the ranking behaves exactly as it did before.
  */
 export function pickAccount(
   members: readonly WorkBuddyPoolMember[],
   nowMs: number,
   orderAccountIds?: readonly string[],
+  incumbentAccountId?: string,
+  creditFloor = 0,
 ): WorkBuddyPoolAccount | undefined {
-  return rankPool(members, nowMs, orderAccountIds).find(row => row.excludedBy === undefined)?.account
+  return rankPool(members, nowMs, orderAccountIds, incumbentAccountId, creditFloor)
+    .find(row => row.excludedBy === undefined)?.account
 }
 
 /**
@@ -651,8 +884,14 @@ export function createLatestWins<Key extends string>(): {
  * has no free model" and "the model you saved is no longer offered" need
  * opposite advice (refresh the catalog / pick another model), and collapsing
  * them would make the card say the wrong one.
+ *
+ * `observed` means "no preference was saved, so this is the model the region's
+ * last chat request actually used" (issue #330). It is distinct from `free` on
+ * purpose: the probe measured the user's real model, not an arbitrary cheap one,
+ * and a surface that says which model a row was tested with should say so.
  */
 export type WorkBuddyPoolTargetSource = 'preferred' | 'free' | 'none' | 'stale'
+  | 'observed'
 
 /** The resolved target model, and where the choice came from. */
 export interface WorkBuddyPoolTarget {
@@ -688,6 +927,43 @@ export interface WorkBuddyPoolTarget {
  * That is the safe direction: no credits are spent while the roster is unknown,
  * and the card offers to switch back to automatic.
  */
+/**
+ * Resolve the model the availability probe should test, given what the user is
+ * ACTUALLY on (issue #330).
+ *
+ * PRECEDENCE, and each step is a deliberate choice:
+ *
+ *   1. An EXPLICIT saved preference wins. It is an instruction — "always test
+ *      with this cheap model" — and silently overriding it would spend the
+ *      user's credits on a model they did not choose.
+ *   2. Otherwise the model from this region's most recent chat request is used
+ *      if the catalog still offers it. This is what makes a green tick mean
+ *      "THE model I am using works" instead of "some model answered".
+ *   3. `undefined` observation (no chat request yet since start-up) falls
+ *      through to {@link resolveTargetModel}, so the previous automatic
+ *      behaviour is untouched for anyone who never sends a message.
+ *
+ * WHY THE OBSERVATION IS VALIDATED against the catalog: a model the roster no
+ * longer offers cannot be tested — the probe would spend a real request asking
+ * for something the upstream does not serve. Falling through reports the
+ * staleness through the saved path instead of hiding it.
+ *
+ * WHY THIS IS A PURE FUNCTION rather than inline in the route: the precedence
+ * above is the whole bug fix, and it must be testable without a live shim,
+ * catalog refresh and credentials. The caller only supplies the three facts.
+ */
+export function resolveProbeModel(
+  catalog: readonly WorkBuddyModelInfo[],
+  savedTargetId: string,
+  observedModelId: string | undefined,
+): WorkBuddyPoolTarget {
+  if (savedTargetId === '' && observedModelId !== undefined) {
+    const offered = catalog.some(model => model.id === observedModelId)
+    if (offered) return { modelId: observedModelId, source: 'observed' }
+  }
+  return resolveTargetModel(catalog, savedTargetId)
+}
+
 export function resolveTargetModel(
   catalog: readonly WorkBuddyModelInfo[],
   preferredId: string | undefined,

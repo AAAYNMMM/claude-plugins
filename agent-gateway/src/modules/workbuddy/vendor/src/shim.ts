@@ -26,27 +26,38 @@ import { preferredAccountName, workbuddyAccountId } from './auth.ts'
 import type { WorkBuddyCatalog } from './catalog.ts'
 import type { WorkBuddyRefusalReport } from './off-thinking.ts'
 import { usageOfChunk } from './body-report.ts'
+import type { WorkBuddyUsageCounts } from './body-report.ts'
 import { hostIsLoopback, originIsLoopback } from './loopback.ts'
 import { DsmlStreamBuffer } from './dsml-recovery.ts'
-import type { RecoveredToolCall, RecoveryGate } from './dsml-recovery.ts'
+import type { BufferOutcome, RecoveredToolCall, RecoveryGate } from './dsml-recovery.ts'
 import { parseQueueAnswer, queueNoticeText } from './queue.ts'
 import {
   declaredTools,
   prepareChatBody,
   modelIdOfBody,
   forceNeutralHead,
+  forceSystemHead,
   channelGateMemberOf,
   isConversationIdGateBody,
   isContextTooLongBody,
+  isBodyOversizeRefusal,
+  BODY_OVERSIZE_MARKER,
+  isToolSchemaRejectBody,
+  toolSchemaRejectAdvice,
   CONTEXT_OVERFLOW_MARKER,
   isFirstMessageGateBody,
   openingEvidenceOfBody,
+  scannedMessageCount,
+  channelFingerprintTrace,
   perturbChannelFingerprints,
   requestEvidenceOf,
   rewriteSessionTitleModel,
+  conversationIdFromSessionId,
   WorkBuddyUpstreamClient,
   type UpstreamErrorKind,
   type WorkBuddyChatResult,
+  /* Issue #316: one line describing WHICH credential a refused request used. */
+  describeProvenance as describeCredential,
 } from './upstream.ts'
 
 /** Minimal logger surface the plugin context already provides. */
@@ -133,6 +144,13 @@ export interface WorkBuddyShimOptions {
    */
   keepPromptLast?: boolean
   /**
+   * Route B (opt-in): the shim reads the pi-ai session-affinity header on the
+   * loopback request and maps it to a domain-separated `X-Conversation-ID`
+   * upstream. The real session id is never forwarded. OFF by default.
+   * See `docs/ROUTE-B-SESSION-ID.md`.
+   */
+  sessionConversationId?: () => boolean
+  /**
    * Extra literal prefixes (issue #133) treated like the harness's injected
    * markers under `keepPromptLast`, for context blocks a companion plugin
    * injects that the built-in list does not know about. Only read when
@@ -192,9 +210,10 @@ export interface WorkBuddyShimOptions {
    * token REFRESH in one place (`store.resolve()`) instead of duplicating it on
    * a path that would silently send expired tokens.
    *
-   * Absent means the store's own selection always serves.
+   * The optional signal releases a request waiting for pool recovery on client
+   * disconnect. Absent means the store's own selection always serves.
    */
-  prepareAccount?: () => Promise<void>
+  prepareAccount?: (signal?: AbortSignal) => Promise<void>
   /**
    * Called for every attempt that failed upstream, before the next one is tried.
    *
@@ -227,13 +246,16 @@ export interface WorkBuddyShimOptions {
    *
    * It exists so the plugin can record what was actually sent without the shim
    * having to know where that record goes: the region belongs to whoever wires
-   * this up, and the report is a plugin concern. The body handed over is the
-   * post-`prepareChatBody` one, because THAT is what the upstream counts.
+   * this up, and the report is a plugin concern. The first argument is the body
+   * of the FIRST upstream attempt (post-prepare, including any learned
+   * perturbation), because THAT is what the upstream counts. The second is the
+   * original host body; comparing its reasoning summary with the first answers
+   * whether this plugin dropped reasoning during preparation (#392).
    *
    * Fired without awaiting: a request must never wait on a diagnostic. The
-   * callee must treat the string as read-only.
+   * callee must treat both strings as read-only.
    */
-  onRequestBody?: (bodyJson: string) => void
+  onRequestBody?: (bodyJson: string, sourceBodyJson?: string) => void
   /**
    * Called with the token counts the UPSTREAM reported for the request whose
    * body was just handed to {@link onRequestBody} (issue #59).
@@ -251,11 +273,25 @@ export interface WorkBuddyShimOptions {
    *
    * Fired without awaiting, and never allowed to fail the request.
    */
-  onUpstreamUsage?: (usage: {
-    promptTokens?: number
-    completionTokens?: number
-    cachedTokens?: number
-  }) => void
+  onUpstreamUsage?: (usage: WorkBuddyUsageCounts) => void
+  /**
+   * Called with the model id of every chat request that reaches this shim
+   * (issue #330).
+   *
+   * WHY THE PLUGIN CANNOT JUST ASK. Which model the user is on lives in the
+   * HOST's session state, not in this plugin's config: the card's
+   * `enabledModelIds` is the set of models offered, not the one in use. The only
+   * place the plugin learns the truth is the request body, which is why the shim
+   * reports it — the same fact `modelIdOfBody` already reads for issue #61.
+   *
+   * The pool's availability probe used to run against a SEPARATE saved
+   * preference, so a user could switch models and still see a green tick earned
+   * by a different one. Per-model quota is the reason that matters: the row
+   * would say "可用" for a model that is exhausted.
+   *
+   * Fired without awaiting, and never allowed to fail the request.
+   */
+  onRequestModel?: (modelId: string) => void
 }
 
 const REQUEST_BODY_LIMIT = 64 * 1024 * 1024
@@ -299,8 +335,17 @@ const KIND_STATUS: Readonly<Record<UpstreamErrorKind, number>> = {
   // The host's bounded in-place retry is exactly right for `6020` (the queue is
   // moving), and for `6021`/`6022` the sentence says what to do instead.
   model_queue: 429,
-  not_found: 404,
+  not_found: 502,
+  // #379: a retired model id (11102) is a model fact, not a billed request the
+  // host can retry on another account. Surface it as 502 so the host sees an
+  // unavailable model rather than a malformed request.
+  model_not_found: 502,
   server: 502,
+  // 401, because that IS what the gateway answered (issue #316). Kept separate
+  // from `session_dead`, which also surfaces as 401: the status is a fact about
+  // the wire, the KIND is what the plugin believes, and `isFailoverWorthy`
+  // decides what happens next.
+  gateway_auth: 401,
   client: 400,
 }
 
@@ -577,6 +622,20 @@ class RecoveryStream {
    * client two answers to the same question.
    */
   private nativeCallsSeen = false
+  /**
+   * The last chunk/choice this stream saw, kept so a call recovered at FLUSH
+   * time can still be framed.
+   *
+   * ISSUE #298 follow-up: a bare block has no marker, so it can only be
+   * recognised once the whole thing has arrived — `flush()` is the only place
+   * that produces these calls. The first version of that feature returned them
+   * from `flush()` without teaching the two flush CONSUMERS to read them, so the
+   * call was dropped while its bytes were stripped: the user got a truncated or
+   * empty answer, with no notice and no retry. Keeping the frame template is
+   * what lets the flush path emit the same `tool_calls` frame `add()` does.
+   */
+  private lastChunk: Record<string, unknown> | undefined
+  private lastChoice: Record<string, unknown> | undefined
 
   private readonly buffer: DsmlStreamBuffer | undefined
 
@@ -598,12 +657,15 @@ class RecoveryStream {
     gate: RecoveryGate | undefined,
     private readonly logger: ShimLogger | undefined,
     notice?: string,
-    /** Called once, with the upstream's token counts, when the stream reports them. */
-    private readonly onUsage?: (usage: {
-      promptTokens?: number
-      completionTokens?: number
-      cachedTokens?: number
-    }) => void,
+    /**
+     * Called once, with the upstream's token counts AND the credits this turn
+     * was billed (issue #320), when the stream reports them.
+     *
+     * The type is the shared {@link WorkBuddyUsageCounts} rather than an inline
+     * copy: the copy used to omit `credit`, which is how the field could exist
+     * on the wire and be unreadable to every consumer at once.
+     */
+    private readonly onUsage?: (usage: WorkBuddyUsageCounts) => void,
   ) {
     this.buffer = gate === undefined ? undefined : new DsmlStreamBuffer(gate)
     this.notice = notice
@@ -673,7 +735,6 @@ class RecoveryStream {
    * the terminator down with it.
    */
   private emitFrame(frame: string): void {
-    if (this.res.writableEnded || this.res.destroyed || this.res.writable === false) return
     if (frame.endsWith('\n\n')) {
       this.res.write(frame)
       return
@@ -728,14 +789,18 @@ class RecoveryStream {
    */
   finish(): void {
     const flushed = this.buffer?.flush()
-    if (flushed !== undefined && flushed.text !== '') {
-      this.noteResidue(!flushed.prose)
-      this.emitContent(flushed.text)
+    if (flushed !== undefined) {
+      // Same rule as `drainBuffer`: a bare block is only ever resolved here, so
+      // its call must be sent before the text it was stripped out of.
+      this.emitFlushedCalls(flushed)
+      if (flushed.text !== '') {
+        this.noteResidue(!flushed.prose)
+        this.emitContent(flushed.text)
+      }
     }
     this.closeWindow()
-    const canWrite = !this.res.writableEnded && !this.res.destroyed && this.res.writable !== false
-    if (!this.sawDone && canWrite) this.emitFrame('data: [DONE]\n\n')
-    if (!this.res.writableEnded && !this.res.destroyed) this.res.end()
+    if (!this.sawDone && this.res.writable) this.emitFrame('data: [DONE]\n\n')
+    if (this.res.writable) this.res.end()
   }
 
   /** Drop held bytes without writing them (used when a retry replaced them). */
@@ -892,6 +957,10 @@ class RecoveryStream {
     // the answer is proven real, frames are queued rather than forwarded.
     this.windowOpened = true
 
+    // Remember the frame template: a bare block is only resolved at flush time,
+    // and the flush consumers need something to build a `tool_calls` frame from.
+    this.lastChunk = chunk
+    this.lastChoice = choiceRecord
     const outcome = this.buffer.add(content)
     if (outcome.calls !== undefined && outcome.calls.length > 0) {
       // Queued through `send` first so it lands ahead of any `finish_reason`
@@ -932,9 +1001,39 @@ class RecoveryStream {
    */
   private drainBuffer(): void {
     const flushed = this.buffer?.flush()
-    if (flushed === undefined || flushed.text === '') return
+    if (flushed === undefined) return
+    // A bare block is resolved EXACTLY HERE (issue #298): it has no marker, so
+    // it cannot be recognised until the whole thing has arrived. Emitting the
+    // call is not optional — `flush()` already swallowed the block's bytes, so
+    // a dropped call means the user sees a truncated answer with no tool
+    // execution, no notice and no retry. The call goes first, mirroring `add()`.
+    this.emitFlushedCalls(flushed)
+    if (flushed.text === '') return
     this.noteResidue(!flushed.prose)
     this.emitContent(flushed.text)
+  }
+
+  /**
+   * Emit calls that `flush()` recovered, if any.
+   *
+   * Shares `callsFrame` with the `add()` path so a flushed call is byte-shaped
+   * like any other; only the framing template differs (the last frame seen).
+   */
+  private emitFlushedCalls(flushed: BufferOutcome): void {
+    if (flushed.calls === undefined || flushed.calls.length === 0) return
+    const chunk = this.lastChunk
+    const choice = this.lastChoice
+    if (chunk === undefined || choice === undefined) {
+      // No frame was ever seen, so there is nothing to build a delta from. That
+      // cannot happen for a bare block (it needs content to exist at all), and
+      // inventing a frame here would be worse than reporting nothing.
+      this.logger?.warn('dsh-connect-workbuddy: recovered a call with no frame template to send it in')
+      return
+    }
+    this.flushNotice()
+    this.send(callsFrame(chunk, choice, flushed.calls), false)
+    this.wroteContent = true
+    this.closeWindow()
   }
 
   /**
@@ -1162,6 +1261,13 @@ function failoverReasonText(failure: WorkBuddyChatResult): string {
     // is at fault. Neither is — the same body will be refused by every account.
     case 'client':
       return '请求被上游拒绝'
+    // A 401/403 from the GATEWAY EDGE (issue #316). The wording avoids every
+    // cause the plugin cannot see: it is neither "your parameters are wrong"
+    // (which is what `client` said, and a reporter measured that to be false —
+    // the same token worked directly) nor "your sign-in died" (#305 disproved
+    // that from an HTML page alone).
+    case 'gateway_auth':
+      return '被网关在边缘拒绝（无法归因到账号或参数）'
     default:
       // No status code here. The caller already renders `（http N）` for every
       // failure, so embedding it again produced "（http 400）（http 400）" — the
@@ -1225,14 +1331,14 @@ function clippedUpstreamText(text: string, limit: number): string {
  * WHAT THAT MARKER MAY NOT SAY (issue #213). It used to read 「网关可能新增了
  * 词条」, and a reporter read it as "this opening went out verbatim" — then
  * reported that the three `assistant` openings the gate had named were never
- * neutralised at all. They were: `forceNeutralHead` puts the head in front of
- * every scanned opening regardless of the list (since 4.15.1), so the request
- * that was refused for the third time had heads on all of them. The marker
- * describes the FIRST attempt and only the opening's FIRST LINE; the gateway
- * matches an exact substring anywhere in the text, so a first line that is
- * absent from the snapshot says nothing about the message as a whole. Both of
- * those are stated in the reply's closing sentence, which is the part a
- * reporter actually quotes back at us.
+ * neutralised at all. The marker describes the FIRST attempt and only the
+ * opening's FIRST LINE; the gateway matches an exact substring anywhere in
+ * the text, so a first line absent from the snapshot says nothing about the
+ * message as a whole. (Since #297 the common rescue adds the head to SYSTEM
+ * only, so a later refused attempt need not have heads on assistant openings
+ * at all — the blind all-role head is now the last rung.) Both facts are
+ * stated in the reply's closing sentence, which is the part a reporter
+ * actually quotes back at us.
  *
  * Capped at {@link CHANNEL_EVIDENCE_LIMIT} entries: a session can carry dozens
  * of system/assistant messages, and a wall of them would bury the one that
@@ -1254,8 +1360,43 @@ function channelEvidenceText(bodyJson: string): string {
     })
     .join('、')
   const hidden = entries.length - shown.length
-  return `请求里被网关扫描的消息开头：${rendered}${hidden > 0 ? `……另有 ${hidden} 条未列出。` : '。'}`
+  // ISSUE #329: say WHICH two numbers these are. "另有 4 条未列出" was read as
+  // "this request carries 8 scanned messages" when the session held 759 — the
+  // excerpt is capped at 8 by the collector and rendered at 4, so the reader
+  // could not tell a complete list from a window onto a long conversation.
+  // That distinction decides whether the list is usable as a coordinate.
+  const total = scannedMessageCount(bodyJson)
+  const scope = total > entries.length
+    ? `（共 ${total} 条被扫描消息，此处列出 ${shown.length} 条：采样上限 ${CHANNEL_EVIDENCE_LIMIT} 条）`
+    : `（共 ${total} 条被扫描消息）`
+  return `请求里被网关扫描的消息开头${scope}：${rendered}${hidden > 0 ? `……另有 ${hidden} 条未列出。` : '。'}`
 }
+
+/**
+ * ISSUE #311 — render the zero-privacy fingerprint trace as an APPENDED line.
+ *
+ * Counts and line numbers only, never message text. A reader can open their own
+ * transcript at the reported line and bisect the suspect sentence; a maintainer
+ * can see whether a known rewrite silently missed. Kept as a separate APPEND so
+ * every existing evidence assertion (which matches the prefix) still holds.
+ */
+function fingerprintTraceText(raw: string, prepared: string): string {
+  const trace = channelFingerprintTrace(raw, prepared)
+  const parts: string[] = []
+  for (const [index, perWord] of trace.occurrences) {
+    const words = [...perWord].map(([word, lines]) => `${word} ${lines.length} 处（行 ${lines.join('/')}${lines.length >= TRACE_LINE_CAP_HINT ? '…' : ''}）`)
+    parts.push(`消息 ${index}: ${words.join('，')}`)
+  }
+  if (trace.unrewrittenRows.length > 0) {
+    parts.push(`改词自检：${trace.unrewrittenRows.length} 条已知指纹仍留在发出的 body 里（改写表第 ${trace.unrewrittenRows.join('/')} 条）`)
+  } else {
+    parts.push('改词自检：全部已知指纹已从发出的 body 清除')
+  }
+  return `零正文指纹线索（仅计数与行号，不含正文）：${parts.join('；')}。`
+}
+
+/** Mirrors the trace's per-word line cap, for the "…" hint only. */
+const TRACE_LINE_CAP_HINT = 6
 
 /** How many message openings the channel-gate reply lists. */
 const CHANNEL_EVIDENCE_LIMIT = 4
@@ -1472,6 +1613,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
   const onAccountFailure = options.onAccountFailure
   const onRequestBody = options.onRequestBody
   const onUpstreamUsage = options.onUpstreamUsage
+  const onRequestModel = options.onRequestModel
   const channelPerturbation = options.channelPerturbation ?? 'failure'
   /**
    * Whether the harness's injected `user` blocks are moved above the real prompt.
@@ -1485,6 +1627,20 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
     ? options.extraInjectedPrefixes.filter(entry => typeof entry === 'string' && entry !== '')
     : []
   const sessionTitleOptions = options.sessionTitle ?? {}
+  /**
+   * Route B (opt-in), read LIVE so the card toggle works without a reload.
+   * pi-ai stamps the host session id on the loopback request as
+   * `x-session-affinity`; we read ONLY that trusted, loopback+bearer-gated
+   * header and map it to a domain-separated digest. The id is never logged,
+   * never forwarded verbatim, and an absent/oversized value is ignored.
+   */
+  const sessionConversationIdEnabled = options.sessionConversationId
+  const readSessionConversationId = (req: IncomingMessage): string | undefined => {
+    if (sessionConversationIdEnabled?.() !== true) return undefined
+    const raw = req.headers['x-session-affinity']
+    const value = typeof raw === 'string' ? raw : Array.isArray(raw) ? raw[0] : undefined
+    return value === undefined ? undefined : conversationIdFromSessionId(value)
+  }
 
   // Per-process shared secret. Lives only in memory; the adapter resolves it
   // as the OpenAI apiKey, which pi-ai sends as `Authorization: Bearer ...`.
@@ -1520,6 +1676,31 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
    * leave the plugin stuck sending a shape that no longer helps.
    */
   let channelNeedsPerturbation = false
+
+  /**
+   * Whether this process has PROVEN that the gateway needs the neutral head on
+   * the SYSTEM opening before it accepts a body (issue #374).
+   *
+   * Same discover-by-failing problem as `channelNeedsPerturbation`, one rung
+   * earlier: rung 1 (`forceSystemHead`) moves the refused `system` opening
+   * behind the neutral head, and when that is what makes the request succeed,
+   * the current code remembers NOTHING — so EVERY later request pays a refused
+   * round trip (~1.7s measured) before the same rescue. Learning this rung
+   * lets the next request start from the system-forced form.
+   *
+   * SYSTEM ONLY, NEVER THE ALL-ROLE HEAD. `forceNeutralHead` also plants the
+   * persona line in ASSISTANT history, which the model copies into its own
+   * answers and the host persists (issue #297/#311). That is why rung 4 stays
+   * unlearned: a "forced-head worked" flag that remembered the blind head
+   * would reintroduce exactly the pollution #297 removed. `forceSystemHead`
+   * touches only system/developer messages and is idempotent (a body that
+   * already starts with the head is left alone), so starting from it is safe.
+   *
+   * Same lifecycle as the perturbation flag: process-local (the gateway rule
+   * can be withdrawn), and self-correcting — a refused system-forced body
+   * clears the flag and falls back to the plain form.
+   */
+  let channelNeedsSystemHead = false
 
   /** Constant-time bearer check; absent or mismatched bearers are rejected. */
   function bearerOk(req: IncomingMessage): boolean {
@@ -1631,9 +1812,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
           writeOpenAIError(res, 500, 'internal', String(error))
         }
       } else {
-        if (!res.writableEnded && !res.destroyed) {
-          res.end()
-        }
+        res.end()
       }
     }
   }
@@ -1675,8 +1854,18 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
     // Before it was its own kind a queue fell through to `server`/`soft_rate`
     // (the status it rides on), both of which fail over — so one queued request
     // walked the whole pool before the user was told their position.
+    //
+    // `gateway_auth` joins them too, on MEASURED evidence (issue #316): the
+    // reporter probed 3 hosts × 2 accounts and all SIX answered 200 + SSE with
+    // the credentials the plugin was refusing, so the edge refusal is not
+    // account-scoped. Rotating would spend one real request per account to
+    // learn nothing — the same waste `channel_reject` was excluded for — and it
+    // would record a failure against a credential that was never at fault.
+    // `model_not_found` joins them for the same reason as `model_busy`: every
+    // account asks for the SAME retired model id and gets the same 11102, so
+    // rotating only spends one real request per account to learn nothing (#379).
     return kind !== 'client' && kind !== 'model_busy' && kind !== 'channel_reject'
-      && kind !== 'model_queue'
+      && kind !== 'model_queue' && kind !== 'gateway_auth' && kind !== 'model_not_found'
   }
 
   async function chatCompletions(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -1684,15 +1873,29 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       writeOpenAIError(res, 415, 'unsupported_media_type', 'Content-Type must be application/json')
       return
     }
+    const controller = new AbortController()
+    // Watch the response before account preparation as well as model streaming.
+    //
+    // `req.on('close')` cannot express "the client hung up" here: Node emits it
+    // as soon as the request STREAM ends, independently of whether the response
+    // reader is still connected. Listening before `readBody` would cancel normal
+    // requests; listening afterwards missed real disconnects in earlier tests. The
+    // response's `close` fires on actual socket teardown instead, which is the
+    // event that means the reader is gone: mid-flight it aborts the upstream
+    // call, and on a normal completion it arrives after `res.end` and changes
+    // nothing.
+    res.on('close', () => controller.abort())
+
     // Let the plugin point the store at whoever the pool's ranking picks for
     // this request BEFORE resolving. Failure is not fatal: the request then goes
     // to whatever the store already had, which is the user's own account — the
     // same behaviour as a plugin with no pool at all.
-    await prepareAccount?.().catch(error => {
+    await prepareAccount?.(controller.signal).catch(error => {
       logger?.warn('dsh-connect-workbuddy: pool account selection failed', error)
     })
+    if (controller.signal.aborted) return
 
-    let credential
+    let credential: WorkBuddyCredential
     try {
       credential = await store.resolve()
     } catch (error: unknown) {
@@ -1700,6 +1903,11 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       return
     }
 
+    // Route B: computed ONCE per request, from the loopback-only affinity
+    // header, and reused across EVERY attempt (preferred, channel-reject
+    // ladder, and account failover) so the same logical request keeps one
+    // conversation id no matter which rung answers it.
+    const sessionConversationId = readSessionConversationId(req)
     const raw = (await readBody(req)).toString('utf8')
     const prepared = rewriteSessionTitleModel(prepareChatBody(raw, {
       keepPromptLast: keepPromptLastEnabled,
@@ -1709,31 +1917,18 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
     // (issue #61). Read ONCE, so every attempt — the first and each failover
     // retry — is remembered against the same model.
     const requestModelId = modelIdOfBody(prepared)
-    // Record WHAT goes upstream (issue #59). Handed the prepared body on purpose:
-    // it is the one the upstream counts, and reading it must not change it.
-    if (onRequestBody !== undefined) {
+    // Issue #330: tell the plugin which model the user is actually on, so the
+    // availability probe tests THAT one instead of a separate saved preference.
+    // Undefined means the body carried no usable id; the probe then falls back
+    // to its previous behaviour rather than measuring a guessed model.
+    if (requestModelId !== undefined && onRequestModel !== undefined) {
       try {
-        onRequestBody(prepared)
+        onRequestModel(requestModelId)
       } catch (error: unknown) {
-        // A diagnostic must never fail a chat request.
-        logger?.warn('dsh-connect-workbuddy: body report failed', error)
+        // Bookkeeping must never fail a chat request.
+        logger?.warn('dsh-connect-workbuddy: request-model report failed', error)
       }
     }
-
-    const controller = new AbortController()
-    // Watch the RESPONSE, not the request.
-    //
-    // `req.on('close')` cannot express "the client hung up" here: Node emits it
-    // as soon as the request STREAM ends — which `readBody` has already done —
-    // so a listener attached after the read never fires at all (measured: the
-    // signal stayed un-aborted through a real disconnect), and one attached
-    // BEFORE the read fires immediately and would abort every request. The
-    // response's `close` fires on actual socket teardown instead, which is the
-    // event that means the reader is gone: mid-flight it aborts the upstream
-    // call, and on a normal completion it arrives after `res.end` and changes
-    // nothing.
-    res.on('close', () => controller.abort())
-
     // Retry the SAME prepared body against the pool's other usable accounts,
     // in the plugin's order, until one serves it or none is left.
     //
@@ -1757,11 +1952,40 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
      * spaces and changes no word the model reads, so starting from it is not a
      * behaviour change, only a saved round trip.
      */
+    // #374: once a request has PROVEN the gateway needs the system opening
+    // behind the neutral head (rung 1 of the ladder), start from that form so
+    // the next request skips the doomed plain first attempt. `forceSystemHead`
+    // touches only system/developer messages and is idempotent, so this never
+    // plants the persona line in assistant history (#297/#311). The ALL-role
+    // head is NOT learned here — that would reintroduce exactly the pollution
+    // #297 removed.
+    const systemHeaded = channelNeedsSystemHead ? forceSystemHead(prepared) ?? prepared : prepared
     const startPerturbed = channelPerturbation === 'always' || channelNeedsPerturbation
     const preferred = startPerturbed
-      ? perturbChannelFingerprints(prepared, channelPerturbation === 'always') ?? prepared
-      : prepared
-    let result = await client.chatStream(credential, preferred, controller.signal)
+      ? perturbChannelFingerprints(systemHeaded, channelPerturbation === 'always') ?? systemHeaded
+      : systemHeaded
+    // Record the FIRST body that actually goes upstream (issue #59), together
+    // with the original host body for the reasoning-loss self-check (#392). This
+    // is deliberately after the learned perturbation is applied: a diagnostic
+    // that recorded `prepared` would not be the body the gateway counts.
+    if (onRequestBody !== undefined) {
+      try {
+        onRequestBody(preferred, raw)
+      } catch (error: unknown) {
+        // A diagnostic must never fail a chat request.
+        logger?.warn('dsh-connect-workbuddy: body report failed', error)
+      }
+    }
+    let result = await client.chatStream(credential, preferred, controller.signal, sessionConversationId)
+    // A refused system-forced body means the rule changed under us: clear the
+    // learned rung and re-send the PLAIN form so the ladder can rediscover what
+    // works. Without this a withdrawn rule could leave the plugin stuck
+    // head-forcing every prompt forever. Mirrors the perturbation self-reset.
+    if (channelNeedsSystemHead && !result.ok && result.kind === 'channel_reject') {
+      channelNeedsSystemHead = false
+      logger?.warn('dsh-connect-workbuddy: a system-forced body was refused too; clearing the learned head preference and retrying from the plain form')
+      result = await client.chatStream(credential, prepared, controller.signal, sessionConversationId)
+    }
     // A refused PERTURBED body means the rule changed under us: fall back to the
     // plain ladder and let it rediscover what works. Without this the plugin
     // could keep sending a shape that no longer helps, forever. `always` is the
@@ -1769,7 +1993,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
     if (channelNeedsPerturbation && !result.ok && result.kind === 'channel_reject') {
       channelNeedsPerturbation = false
       logger?.warn('dsh-connect-workbuddy: a perturbed body was refused too; clearing the learned preference and retrying from the plain form')
-      result = await client.chatStream(credential, prepared, controller.signal)
+      result = await client.chatStream(credential, prepared, controller.signal, sessionConversationId)
     }
 
     /**
@@ -1783,17 +2007,24 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
      * sends the same bytes, so without a rescue the only outcome is a dead end
      * the reader cannot get out of.
      *
-     * Two rungs, both on the SAME credential (the gate reads the request, not
+     * Four rungs, all on the SAME credential (the gate reads the request, not
      * the account, which is why `channel_reject` is not failover-worthy):
      *
-     *   1. `forceNeutralHead` — move every scanned opening behind the neutral
-     *      head. Measured: whatever the banned opening is, moving it off the
-     *      start of the content answers 200.
+     *   1. `forceSystemHead` — move the SYSTEM opening behind the neutral head.
+     *      Measured: whatever the banned opening is, moving it off the start of
+     *      the content answers 200. Only system is touched (issue #297): an
+     *      assistant head is copied by the model into future replies, so the
+     *      common rescue must not plant it in assistant history.
      *   2. `perturbChannelFingerprints` — insert zero-width spaces at the
      *      sentence boundaries of the scanned messages, which breaks an
      *      exact-substring fingerprint without changing a word the model reads.
      *      This is the rung that rescues the inside-the-prompt fingerprints,
      *      where rung 1 is a no-op.
+     *   3. dense `perturbChannelFingerprints` — same, at every word boundary,
+     *      for a fingerprinted prose span with no punctuation.
+     *   4. `forceNeutralHead` — the LAST resort: the blind, all-role head. Only
+     *      when 1–3 failed. This is the one that plants the persona line in
+     *      assistant history, so it is reserved for the unmeasured case.
      *
      * Both return `undefined` when they would change nothing; that is the
      * signal not to spend a request on a body that would be refused identically.
@@ -1804,47 +2035,118 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
      * as an account failure: it was the request that was refused, not the
      * credential.
      */
-    let retriedWithForcedHead = false
+    let retriedWithSystemHead = false
     let retriedWithPerturbation = false
     let retriedWithDensePerturbation = false
-    if (!result.ok && result.kind === 'channel_reject' && !controller.signal.aborted) {
-      const forced = forceNeutralHead(prepared)
+    let retriedWithBlindHead = false
+    /**
+     * The channel-gate rescue ladder, as a reusable step.
+     *
+     * ISSUE #302 / #307. This used to be an inline block that ran ONCE, on the
+     * first account's first answer only. But `channel_reject` is not failover-
+     * worthy (`isFailoverWorthy` excludes it), so the failover loop can still
+     * END on one: an account that answers 429/402/5xx is swapped for another,
+     * and THAT account's answer to the same body is a 11128. The ladder had
+     * already run (or been skipped) before the loop, so the final refusal —
+     * the one the user actually reads — never saw a rescue, and `retryNote`
+     * came back EMPTY even though the request was refused for a prompt reason.
+     *
+     * Making it a function lets the SAME ladder run again after failover, once,
+     * on the result the user will actually see. The `retried*` flags are shared
+     * so the second call is a no-op when the first already spent all three
+     * rungs — no extra request is sent for a body the ladder already tried.
+     */
+    const rescueChannelReject = async (
+      initial: WorkBuddyChatResult,
+    ): Promise<WorkBuddyChatResult> => {
+      if (initial.ok || initial.kind !== 'channel_reject' || controller.signal.aborted) return initial
+      let current: WorkBuddyChatResult = initial
+      // ISSUE #297: the first rung moves ONLY the system opening behind the
+      // neutral head. system is what the gateway's offset-0 gate reads and is
+      // not the model's own history, so this rescues the measured #98/#189
+      // shapes WITHOUT planting the persona line in assistant turns (which the
+      // model copies into future replies and the host persists).
+      const forced = forceSystemHead(prepared)
       if (forced !== undefined) {
-        logger?.warn('dsh-connect-workbuddy: the channel gate refused the body; retrying once with the neutral head forced in front of every opening')
-        result = await client.chatStream(credential, forced, controller.signal)
-        retriedWithForcedHead = true
+        logger?.warn('dsh-connect-workbuddy: the channel gate refused the body; retrying once with the neutral head on the system opening only')
+        current = await client.chatStream(credential, forced, controller.signal, sessionConversationId)
+        // ISSUE #322: record "the gate refused THIS transform", not merely
+        // "a request was spent". If this rung answers 429/success the ladder
+        // stops (the later rungs require channel_reject), and marking the rung
+        // as spent here is what made a later account's 11128 look already
+        // rescued. Only a repeated channel_reject means this transform failed
+        // against the gate and should not be retried on the final answer.
+        retriedWithSystemHead = !current.ok && current.kind === 'channel_reject'
+        // #374: THE SYSTEM HEAD IS WHAT WORKED, so remember it — the next
+        // request starts from `forceSystemHead(prepared)` and skips this doomed
+        // plain first attempt. Only on SUCCESS, and only the system-only head:
+        // learning the all-role head would plant the persona line in assistant
+        // history (#297/#311). Idempotent, so the next request cannot double-add.
+        if (current.ok) channelNeedsSystemHead = true
       }
-      if (!result.ok && result.kind === 'channel_reject' && !controller.signal.aborted) {
+      if (!current.ok && current.kind === 'channel_reject' && !controller.signal.aborted) {
         const rescued = perturbChannelFingerprints(forced ?? prepared)
         if (rescued !== undefined) {
           logger?.warn('dsh-connect-workbuddy: the channel gate refused the body again; retrying once with an invisible perturbation of the scanned text')
-          result = await client.chatStream(credential, rescued, controller.signal)
-          retriedWithPerturbation = true
+          current = await client.chatStream(credential, rescued, controller.signal, sessionConversationId)
+          retriedWithPerturbation = !current.ok && current.kind === 'channel_reject'
           // THE PERTURBATION IS WHAT WORKED, so remember it: the next request
           // in this process starts perturbed and skips both doomed attempts.
           // Only set on SUCCESS — a perturbation that is also refused teaches
           // nothing about what the gateway wants.
-          if (result.ok) channelNeedsPerturbation = true
+          if (current.ok) channelNeedsPerturbation = true
         }
       }
       // The dense rescue is deliberately last: it is the least byte-conservative
       // form, and the gateway's own wording gives no hint that it would be needed.
       // It exists because both measured rungs are punctuation-dependent and a
       // fingerprinted prose span can contain no punctuation at all.
-      if (!result.ok && result.kind === 'channel_reject' && !controller.signal.aborted) {
+      if (!current.ok && current.kind === 'channel_reject' && !controller.signal.aborted) {
         const dense = perturbChannelFingerprints(forced ?? prepared, true)
         if (dense !== undefined) {
           logger?.warn('dsh-connect-workbuddy: the channel gate refused the sparse perturbation too; retrying once with a dense word-boundary perturbation')
-          result = await client.chatStream(credential, dense, controller.signal)
-          retriedWithDensePerturbation = true
+          current = await client.chatStream(credential, dense, controller.signal, sessionConversationId)
+          retriedWithDensePerturbation = !current.ok && current.kind === 'channel_reject'
           // Dense is the strongest form; remembering it is safe only for the
           // `failure` policy, which exists to learn from a successful rescue.
-          if (result.ok && channelPerturbation === 'failure') channelNeedsPerturbation = true
+          if (current.ok && channelPerturbation === 'failure') channelNeedsPerturbation = true
         }
       }
+      // ISSUE #297 — LAST rung: the blind, all-role neutral head. Reserved for
+      // the unmeasured case of an assistant opening that is neither in the
+      // prefix blacklist nor covered by the phrase rewrites. It is deliberately
+      // last because it is the one that plants the persona line in assistant
+      // history (#297): the model imitates its own past answers. If system-only
+      // and both perturbations already worked, this rung never runs, so a
+      // normal rescue leaves assistant history clean.
+      if (!current.ok && current.kind === 'channel_reject' && !controller.signal.aborted) {
+        const blind = forceNeutralHead(forced ?? prepared)
+        if (blind !== undefined) {
+          logger?.warn('dsh-connect-workbuddy: the system-only head and both perturbations were refused; retrying once with the neutral head forced in front of every opening (including assistant history)')
+          current = await client.chatStream(credential, blind, controller.signal, sessionConversationId)
+          retriedWithBlindHead = !current.ok && current.kind === 'channel_reject'
+        }
+      }
+      // #302: a ladder that entered the `channel_reject` branch but had nothing
+      // it could change used to be silent. Say so — "no rescue was possible"
+      // and "the rescue was skipped" are different facts to the reader.
+      if (!current.ok && current.kind === 'channel_reject'
+        && !retriedWithSystemHead && !retriedWithPerturbation && !retriedWithDensePerturbation && !retriedWithBlindHead) {
+        logger?.warn('dsh-connect-workbuddy: the channel gate refused the body, but no rescue transform could change it (every scanned opening already neutral); no retry was spent')
+      }
+      return current
     }
+    result = await rescueChannelReject(result)
 
     const triedAccountIds: string[] = []
+    /**
+     * How many accounts actually RECEIVED a chat request, including the final
+     * one. `triedAccountIds` alone UNDERCOUNTS by one when the loop ends on a
+     * channel_reject: the loop pushes an id before asking for the NEXT account,
+     * and a channel_reject is not failover-worthy, so the account that produced
+     * the final 11128 was never pushed. #302 / #307.
+     */
+    let attemptCount = 1
     /**
      * The account the request STARTED on, and the reason it was abandoned.
      *
@@ -1947,7 +2249,29 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       switchedFrom ??= describeAccount(credential)
       switchedBecause ??= failoverReasonText(result)
       credential = next
-      result = await client.chatStream(credential, prepared, controller.signal)
+      // #302 / #307: reuse the PREFERRED body, not the raw `prepared`. If the
+      // learned perturbation (or `always`) was in force, the first account's
+      // attempt already used it; re-sending the unperturbed bytes here would
+      // knowingly walk into the gate the plugin already knows is closed.
+      result = await client.chatStream(credential, preferred, controller.signal, sessionConversationId)
+      attemptCount += 1
+    }
+    // ISSUE #302 / #307: failover can END on a channel_reject even though it
+    // never STARTS from one (channel_reject is not failover-worthy). The ladder
+    // above ran on the FIRST account's answer, so this final answer had none.
+    // Run it once more on exactly the result the user will read.
+    //
+    // ISSUE #322: the OLD guard used the shared `retried*` flags here — "a rung
+    // was spent on SOME attempt" stood in for "the final 11128 was rescued".
+    // Those are not the same. If account A's rung-1 retry hit 429 (not another
+    // 11128), the ladder correctly stopped there, but the flag was set anyway,
+    // so B's fresh 11128 — the one the user actually reads — got NO ladder at
+    // all. Gate on the shape that actually needs a rescue instead: the final
+    // answer is a channel_reject AND failover happened (a different account
+    // received a request). A single-account 11128 has attemptCount === 1 and
+    // was already laddered above, so it stays a no-op — no extra request.
+    if (!result.ok && result.kind === 'channel_reject' && attemptCount > 1) {
+      result = await rescueChannelReject(result)
     }
     // The final attempt's failure — recorded only if the loop did not already
     // record it (it does not: the loop records each attempt as it starts the
@@ -1963,11 +2287,13 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       // account the user selected failing, and the user cannot tell whether the
       // fallbacks were even attempted.
       //
-      // `triedAccountIds` already holds every account that SERVED an attempt —
-      // the loop pushes each one before asking for the next — so its length IS
-      // the attempt count. Adding one here reported a phantom extra account.
-      const attempts = triedAccountIds.length
-      const note = attempts > 1 ? `（已尝试 ${attempts} 个账号）` : ''
+      // `attemptCount` counts every account that actually received a request.
+      // It starts at 1 (the selected account) and grows on each failover, so a
+      // final `channel_reject` — which ends the loop before the last account is
+      // pushed to `triedAccountIds` — is still counted. Using
+      // `triedAccountIds.length` here UNDERCOUNTED and hid the note entirely in
+      // the two-account 429→11128 case (#302 / #307).
+      const note = attemptCount > 1 ? `（已尝试 ${attemptCount} 个账号）` : ''
       // WHY THERE WAS NOWHERE ELSE TO GO. Asked only when the request actually
       // failed, so the success path never pays for it, and only when a POOL
       // SEARCH really ran — which is a different question from whether the host
@@ -2141,11 +2467,15 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
         if (detail?.upstreamCode !== undefined) meta.push(`code ${detail.upstreamCode}`)
         if (detail?.requestId !== undefined) meta.push(`requestId ${detail.requestId}`)
         const stamp = meta.length === 0 ? '' : `（${meta.join('，')}）`
-        const evidence = channelEvidenceText(raw)
+        // ISSUE #311: append a zero-privacy fingerprint trace (counts + line
+        // numbers + rewrite self-check) so a middle-of-prompt match in a huge
+        // system can be bisected by the reader, without leaking any text.
+        const evidence = channelEvidenceText(raw) + fingerprintTraceText(raw, prepared)
         const retries: string[] = []
-        if (retriedWithForcedHead) retries.push('强制中性头')
+        if (retriedWithSystemHead) retries.push('system 中性头')
         if (retriedWithPerturbation) retries.push('一次不可见扰动')
         if (retriedWithDensePerturbation) retries.push('一次密集不可见扰动')
+        if (retriedWithBlindHead) retries.push('全消息中性头')
         const retryNote = retries.length === 0 ? '' : `，并已用${retries.join('与')}重试过`
         // ISSUE #113: WHICH MEMBER of the `11128` family this is, decided by the
         // plugin's OWN evidence rather than by the upstream's `msg` — which
@@ -2188,9 +2518,11 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
           '该请求被 WorkBuddy 网关的渠道校验拦截，上游把它描述成「不是官方客户端发出的」，但那是误导性文案：' +
           '网关扫描每一条 system 与 assistant 消息（开头做前缀匹配，正文做精确子串匹配），与账号、积分、额度、网络都无关，换账号或换区域也不会改变结果。' +
           '插件已对已知的第三方 agent 指纹做归一化' + retryNote +
-          (retriedWithForcedHead
+          (retriedWithBlindHead
             ? '；这次重试里每一条被扫描消息都已经加了中性头，仍然被拒，说明卡点不在这些开头本身'
-            : '') +
+            : retriedWithSystemHead
+              ? '；这次重试只给 system 开头加了中性头（assistant 历史保持原样，避免模型模仿），仍然被拒'
+              : '') +
           '。上面标着「不在插件已知名单里」的，只说明该消息的首行不是已知指纹，既不表示这条消息没被处理，也不表示它一定有问题；' +
           '如果这些消息确实有问题，命中的更可能是中段的某一句。请把这条报错整段反馈到 issue 里——首行之外的线索只能从完整请求里找'
         writeOpenAIError(res, KIND_STATUS[result.kind], result.kind, message, hostErrorCode(result.kind))
@@ -2227,7 +2559,15 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       // itself (issue #83), and the reader cannot act on the generic sentence:
       // the remedy is unticking one checkbox, not "adjust the request".
       const refusedTier = reasoningTierRefusal(result)
+      // Issue #253: a tool-definition refusal (11129) is the OTHER parameter
+      // rejection whose real remedy lives nowhere in the upstream's reply —
+      // whose advice is "start a new task or switch models", pointing at
+      // neither the tools nor the plugin. Recognised by CODE here rather than
+      // given a kind of its own: `client` already means "no account can help"
+      // and already skips failover, so this stays an ADVICE change only.
+      const toolSchemaRefused = result.kind === 'client' && isToolSchemaRejectBody(result.message)
       const receipt = refusedTier
+        ?? (toolSchemaRefused ? toolSchemaRejectAdvice() : undefined)
         ?? detail?.tips
         ?? detail?.displayMsg
         ?? clippedUpstreamText(result.message, 400)
@@ -2237,11 +2577,28 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       // The pool sentence is emitted only when a search really produced a verdict.
       const advice = refusedTier !== undefined
         ? '这不是账号或网络问题：该模型实测拒绝「off」推理档位，请到模型卡片里取消该行的「可关闭思考」勾选后重试'
-        : result.kind === 'client'
-          ? '该请求被上游按参数拒绝：与网络、账号、额度都无关，换账号也不会改变结果，请按上面的提示调整后重试'
-          : shortfall === undefined
-            ? ''
-            : '建议换一个模型继续，或稍后等待该账号的额度恢复'
+        : toolSchemaRefused
+          // The upstream's own tips ("请新建任务，或换个模型") are REPLACED for
+          // this family: they send the reader to two remedies that cannot work,
+          // and issue #253 is the record of what that costs.
+          ? '按上面列出的写法检查工具定义；换模型只是绕开，不会修好它'
+          : result.kind === 'client'
+            ? '该请求被上游按参数拒绝：与网络、账号、额度都无关，换账号也不会改变结果，请按上面的提示调整后重试'
+            : result.kind === 'gateway_auth'
+              // NOT "参数问题" (a reporter measured the same token answering 200
+              // directly, so parameters were not at fault) and NOT "登录失效"
+              // (#305 disproved that from an HTML page). What is true: the edge
+              // refused, the plugin cannot attribute it, and here is WHICH
+              // credential was sent — the one fact that localises it (issue #316).
+              ? (result.provenance === undefined
+                // Without provenance there is no 「凭据来源」 line to point at, and
+                // telling the reader to include it would send them looking for
+                // text that does not exist (caught by this file's own test).
+                ? '这是一次边缘拒绝，插件无法据此判定账号或参数有问题'
+                : '这是一次边缘拒绝，插件无法据此判定账号或参数有问题；请把上面「凭据来源」那行连同本段一起反馈')
+              : shortfall === undefined
+              ? ''
+              : '建议换一个模型继续，或稍后等待该账号的额度恢复'
       // `displayTips` and most `msg` bodies already end in a full stop, so gluing
       // an advice sentence on would read "。。" — the upstream's sentence is left
       // exactly as it arrived, minus that final stop, and the join supplies one.
@@ -2259,15 +2616,36 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       // ("请精简内容") the host could not act on. The English clause goes FIRST so
       // a detector reading the head of the message sees it, and the upstream's
       // own sentence stays right after it so the human still gets the real advice.
+      // ISSUE #258: a request refused because its BODY exceeded a local byte
+      // ceiling is, from the host's point of view, the same situation as a
+      // token overflow — the fix is to fold history and retry, and the host's
+      // ladder keys on the English phrase. Without this marker the refusal
+      // reached the host as a plain `client` 400, which it will not recover
+      // from, so the same oversized body was re-sent on every attempt.
+      //
+      // The upstream's own sentence is still the receipt right after it (see
+      // `receipt` above), so nothing is rewritten or disguised: the marker is an
+      // ADDITIONAL clause, and the real cause stays readable.
+      const bodyOversize = isBodyOversizeRefusal(result.message)
       const overflow = isContextTooLongBody(result.message)
         ? `${CONTEXT_OVERFLOW_MARKER}。`
-        : ''
+        : bodyOversize
+          ? `${BODY_OVERSIZE_MARKER}。`
+          : ''
       const body = `${overflow}${advice === '' ? receipt : `${receipt.replace(/[。.]$/u, '')}。${advice}`}`
+      // ISSUE #316: which credential this request used. Only for kinds where the
+      // question "was it this file or another copy of the same account" is live —
+      // a `gateway_auth` edge refusal, and a credential rejection. Adding it to
+      // every failure would bury the sentence that actually matters.
+      const provenance = (result.kind === 'gateway_auth' || result.kind === 'session_dead')
+        && result.provenance !== undefined
+        ? ` 凭据来源：${describeCredential(result.provenance)}。`
+        : ''
       writeOpenAIError(
         res,
         KIND_STATUS[result.kind],
         result.kind,
-        `workbuddy 上游失败：${failoverReasonText(result)}（http ${result.status}）${note}${why}${stamp}。${body}`,
+        `workbuddy 上游失败：${failoverReasonText(result)}（http ${result.status}）${note}${why}${stamp}。${body}${provenance}`,
         hostErrorCode(result.kind),
       )
       return
@@ -2295,6 +2673,11 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       // (`pwdsh` for `pwsh`) is read as that tool instead of falling back to
       // plain text. Same rule as above — only ever a name already on offer.
       repairNearMissName: true,
+      // Issue #298: recover a call written with NO marker at all. The trigger is
+      // the protocol's own vocabulary (`tool_call` / `arg_key` / `arg_value` /
+      // `parameter`), never a tool or parameter name alone — `<bash>ls</bash>`
+      // in a user's sentence must never become a call. See `PROTOCOL_VOCABULARY`.
+      bareMarkup: true,
       ...declared.pinnedToolName === undefined ? {} : { pinnedToolName: declared.pinnedToolName },
     }
 
@@ -2317,7 +2700,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       const retryTried = [...triedAccountIds, workbuddyAccountId(credential)]
       let retryCredential = credential
       for (;;) {
-        const attempt = await client.chatStream(retryCredential, prepared, controller.signal)
+        const attempt = await client.chatStream(retryCredential, prepared, controller.signal, sessionConversationId)
         if (attempt.ok) {
           // The first attempt's held bytes are dropped, not shown: showing them
           // and then the retry would be the two-answers-spliced-together failure

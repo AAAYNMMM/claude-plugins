@@ -16,95 +16,92 @@
  */
 
 import { isRouterModelId } from './native-modality.ts'
-import type { WorkBuddyUpstreamModel } from './upstream.ts'
+import type { WorkBuddyCatalogDegradation, WorkBuddyUpstreamModel } from './upstream.ts'
 
 /** One model entry the adapter exposes. */
 export type WorkBuddyModelInfo = WorkBuddyUpstreamModel
 
 /**
- * Static CLI models captured from the CN endpoint (2026-08-30). The upstream
- * refresh replaces this list at startup; it exists so the provider registers
- * with a usable catalog even while the first fetch is in flight or offline.
+ * Static CLI model snapshots, used only while the first live refresh is in
+ * flight or when the upstream cannot be read. They keep the provider non-empty;
+ * a successful `fetchModels()` always replaces them.
  *
- * The upstream's `auto` ROUTER is deliberately absent, matching what
- * `selectCliModels` now does to the live roster: it resolves to a different
- * model per request, so it is not a row this plugin can describe. Keeping it
- * here would have reintroduced it on the offline/第一帧 path only, which is the
- * hardest kind of inconsistency to notice.
+ * SNAPSHOT DATE: 2026-12-10. Both rosters were re-read through the plugin's own
+ * `WorkBuddyUpstreamClient.fetchModels()` before this update. The previous
+ * snapshots (2026-08-30 CN / 2026-09-11 global) had drifted: 7 of 11 CN ids and
+ * 4 of 19 global ids were no longer in the live roster (issue #393), so the
+ * offline/first-frame path advertised models that could not serve.
+ *
+ * NO PRICES, EVER. A captured `creditMultiplier` ages into a wrong price, and
+ * the live overlay would then win over the user's saved directory (issue #214).
+ * An absent multiplier renders as "no rate" and `pickFreeModel` treats absence
+ * as NOT free, so the pool can never probe a paid model by mistake. Only the
+ * roster (id, display name, context window, max output) is captured here.
+ *
+ * The upstream `auto` / `default-model` ROUTERS are deliberately absent: they
+ * resolve to a different model per request and are filtered from the live
+ * roster too (see `ROUTER_MODEL_IDS`). Shipping them here would reintroduce the
+ * row on the offline path only — the one place nobody looks.
  */
 export const FALLBACK_WORKBUDDY_MODELS: readonly WorkBuddyModelInfo[] = [
-  { id: 'hy3', name: 'Hy3', contextWindow: 192_000, maxTokens: 64_000 },
-  { id: 'glm-5v-turbo', name: 'GLM-5v-Turbo', contextWindow: 200_000, maxTokens: 64_000 },
-  { id: 'glm-5.3', name: 'GLM-5.3', contextWindow: 1_000_000, maxTokens: 48_000 },
-  { id: 'glm-5.2', name: 'GLM-5.2', contextWindow: 1_000_000, maxTokens: 48_000 },
-  { id: 'glm-5.1', name: 'GLM-5.1', contextWindow: 200_000, maxTokens: 48_000 },
-  { id: 'minimax-m3', name: 'MiniMax-M3', contextWindow: 512_000, maxTokens: 128_000 },
+  { id: 'hy4std', name: 'Hy4', contextWindow: 960_000, maxTokens: 64_000 },
+  { id: 'hy4flash-free', name: 'Hy4 flash', contextWindow: 960_000, maxTokens: 64_000 },
+  { id: 'hy4flash', name: 'Hy4 flash', contextWindow: 960_000, maxTokens: 64_000 },
+  { id: 'minimax-m4', name: 'MiniMax-M4', contextWindow: 1_000_000, maxTokens: 128_000 },
+  { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash', contextWindow: 1_000_000, maxTokens: 128_000 },
+  { id: 'glm-5.4', name: 'GLM-5.4', contextWindow: 1_000_000, maxTokens: 32_768 },
+  { id: 'glm-5.3', name: 'GLM-5.3', contextWindow: 1_000_000, maxTokens: 64_000 },
+  { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash', contextWindow: 1_000_000, maxTokens: 131_072 },
+  { id: 'glm-5.2', name: 'GLM-5.2', contextWindow: 1_000_000, maxTokens: 64_000 },
+  { id: 'space-bunny', name: 'Space-Bunny', contextWindow: 1_000_000, maxTokens: 128_000 },
+  { id: 'minimax-m3.1-flash', name: 'MiniMax-M3.1-Flash', contextWindow: 1_000_000, maxTokens: 128_000 },
+  { id: 'kimi-k3.1-pro', name: 'Kimi-K3.1-Pro', contextWindow: 1_000_000, maxTokens: 32_000 },
   { id: 'kimi-k3-1', name: 'Kimi-K3', contextWindow: 1_000_000, maxTokens: 32_000 },
-  { id: 'kimi-k2.7', name: 'Kimi-K2.7-Code', contextWindow: 256_000, maxTokens: 32_000 },
-  { id: 'kimi-k2.6', name: 'Kimi-K2.6', contextWindow: 256_000, maxTokens: 32_000 },
-  { id: 'deepseek-v4-flash', name: 'Deepseek-V4-Flash', contextWindow: 1_000_000, maxTokens: 50_000 },
-  { id: 'deepseek-v4-pro', name: 'Deepseek-V4-Pro', contextWindow: 1_000_000, maxTokens: 50_000 },
+  { id: 'kimi-k2.8-preview', name: 'Kimi-K2.8-Preview', contextWindow: 1_000_000, maxTokens: 64_000 },
+  { id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro', contextWindow: 1_000_000, maxTokens: 128_000 },
+  { id: 'step-5', name: 'Step-5', contextWindow: 1_000_000, maxTokens: 64_000 },
+  { id: 'mimo-v2.6-pro', name: 'Xiaomi MiMo-V2.6-Pro', contextWindow: 1_000_000, maxTokens: 128_000 },
 ]
 
-/**
- * Static CLI models captured from the INTERNATIONAL gateway's desktop-channel
- * product config (`www.workbuddy.ai/v3/config`, 2026-09-11). The two regions
- * expose different rosters — the CN list has no `gpt-*`/`gemini-*` entries —
- * so a global account must never be seeded with the CN list. Like the CN
- * fallback this is replaced by the live refresh; it only keeps the provider
- * usable before the first fetch lands. Order mirrors the upstream.
- *
- * ⚠️ IT CARRIES NO `creditMultiplier`, AND THAT IS THE FIX FOR ISSUE #214.
- * This list used to hardcode one rate per model, captured on 2026-09-11. The
- * upstream moves those rates — the reporter measured `glm-5.3` at x0.69 and
- * `hy4-preview` at x0.29 on 2026-11-04 against the x0.79 / x0.00 written
- * here — so every captured rate aged into a WRONG PRICE. Worse, the overlay
- * rule (`overlayLiveCapabilities`: the live side owns `creditMultiplier`)
- * meant this table WON over the user's saved directory whenever the catalog
- * still held it, which is exactly the reported symptom: the card showed the
- * built-in table's figures, not the saved ones and not the upstream's.
- *
- * A price is a FACT ABOUT NOW, and this module never learns "now": it is the
- * offline placeholder, written once and never refreshed. So it must not
- * assert a price at all. An absent multiplier renders as "no rate" — the
- * honest answer — and `pickFreeModel` deliberately treats absence as NOT
- * free, so the account pool can never probe a paid model by mistake. The CN
- * table has always been shaped this way for the same reason.
- *
- * The ROSTER (ids, names, windows) stays: that is what keeps the provider
- * non-empty while the first fetch is in flight, and an id list ages far
- * more slowly than a price list.
- */
+/** International-channel snapshot, re-read through `fetchModels()` on 2026-12-10. */
 export const FALLBACK_WORKBUDDY_MODELS_GLOBAL: readonly WorkBuddyModelInfo[] = [
-  // `default-model` is deliberately ABSENT: it is the international gateway's
-  // `auto` router (name "Auto", `isDefault: true`, no declared `credits`), and
-  // `ROUTER_MODEL_IDS` drops it from the live roster. This list must agree —
-  // shipping it here would reintroduce the row on the offline path only, which
-  // is the one place nobody looks. See `src/native-modality.ts`.
   { id: 'fast-model', name: 'Fast', contextWindow: 200_000, maxTokens: 32_000 },
   { id: 'balanced-model', name: 'Balanced', contextWindow: 256_000, maxTokens: 32_000 },
   { id: 'primary-model', name: 'Primary', contextWindow: 272_000, maxTokens: 72_000 },
-  { id: 'deep-model', name: 'Deep', contextWindow: 176_000, maxTokens: 24_000 },
-  // The desktop channel's free-flagged `deepseek-v4.1-flash` is the reason the
-  // global roster is read from that channel at all — the CLI channel omits it.
-  // Its rate is NOT pinned here: the reporter measured it billing real credits
-  // while the channel still advertised x0.00, so a captured "free" is the most
-  // expensive thing this table could claim.
-  { id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash', contextWindow: 1_000_000, maxTokens: 128_000 },
-  { id: 'gpt-6-astra', name: 'GPT-6-Astra', contextWindow: 1_000_000, maxTokens: 128_000 },
-  { id: 'hy4-preview', name: 'Hy4 preview', contextWindow: 1_000_000, maxTokens: 64_000 },
+  { id: 'hy4-preview', name: 'Hy4 Preview', contextWindow: 1_000_000, maxTokens: 64_000 },
   { id: 'hy3', name: 'Hy3', contextWindow: 192_000, maxTokens: 64_000 },
+  { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash', contextWindow: 1_000_000, maxTokens: 128_000 },
+  { id: 'deepseek-v4.1-flash-sg', name: 'DeepSeek-V4.1-Flash', contextWindow: 1_000_000, maxTokens: 128_000 },
+  { id: 'gpt-6-astra', name: 'GPT-6-Astra', contextWindow: 1_000_000, maxTokens: 128_000 },
+  { id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol', contextWindow: 1_000_000, maxTokens: 128_000 },
+  { id: 'gpt-6-sol', name: 'GPT-6-Sol', contextWindow: 1_000_000, maxTokens: 128_000 },
+  { id: 'gpt-6-luna', name: 'GPT-6-Luna', contextWindow: 1_000_000, maxTokens: 128_000 },
   { id: 'gpt-5.6-sol', name: 'GPT-5.6-Sol', contextWindow: 1_000_000, maxTokens: 128_000 },
   { id: 'gpt-5.6-terra', name: 'GPT-5.6-Terra', contextWindow: 1_000_000, maxTokens: 128_000 },
   { id: 'gpt-5.6-luna', name: 'GPT-5.6-Luna', contextWindow: 1_000_000, maxTokens: 128_000 },
   { id: 'gpt-5.5', name: 'GPT-5.5', contextWindow: 1_000_000, maxTokens: 128_000 },
   { id: 'gpt-5.4', name: 'GPT-5.4', contextWindow: 272_000, maxTokens: 72_000 },
-  { id: 'gpt-5.3-codex', name: 'GPT-5.3-Codex', contextWindow: 272_000, maxTokens: 72_000 },
-  { id: 'gemini-3.5-flash', name: 'Gemini-3.5-Flash', contextWindow: 1_000_000, maxTokens: 65_536 },
+  { id: 'grok-4.7', name: 'Grok-4.7', contextWindow: 500_000, maxTokens: 128_000 },
+  { id: 'gemini-3.8-flash', name: 'Gemini-3.8-Flash', contextWindow: 1_000_000, maxTokens: 65_536 },
+  { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash', contextWindow: 1_000_000, maxTokens: 32_000 },
   { id: 'glm-5.3', name: 'GLM-5.3', contextWindow: 1_000_000, maxTokens: 48_000 },
   { id: 'glm-5.2', name: 'GLM-5.2', contextWindow: 1_000_000, maxTokens: 48_000 },
+  { id: 'minimax-m3.1-flash', name: 'MiniMax-M3.1-Flash', contextWindow: 1_000_000, maxTokens: 128_000 },
+  { id: 'kimi-k3.1-pro', name: 'Kimi-K3.1-Pro', contextWindow: 1_000_000, maxTokens: 32_000 },
+  { id: 'kimi-k3.1-pro-highspeed', name: 'Kimi-K3.1-Pro-Highspeed', contextWindow: 1_000_000, maxTokens: 32_000 },
   { id: 'kimi-k3', name: 'Kimi-K3', contextWindow: 1_000_000, maxTokens: 32_000 },
-  { id: 'kimi-k2.6', name: 'Kimi-K2.6', contextWindow: 256_000, maxTokens: 32_000 },
+  { id: 'max-model', name: 'Max', contextWindow: 272_000, maxTokens: 72_000 },
+  { id: 'hy4std', name: 'Hy4', contextWindow: 960_000, maxTokens: 64_000 },
+  { id: 'hy4flash', name: 'Hy4 flash', contextWindow: 960_000, maxTokens: 64_000 },
+  { id: 'hy4flash-free', name: 'Hy4 flash', contextWindow: 960_000, maxTokens: 64_000 },
+  { id: 'minimax-m4', name: 'MiniMax-M4', contextWindow: 1_000_000, maxTokens: 128_000 },
+  { id: 'gpt-6.2-astra', name: 'GPT-6.2-Astra', contextWindow: 1_000_000, maxTokens: 128_000 },
+  { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', contextWindow: 1_000_000, maxTokens: 128_000 },
+  { id: 'gpt-6.1-terra', name: 'GPT-6.1-Terra', contextWindow: 1_000_000, maxTokens: 128_000 },
+  { id: 'gemini-4-hydrogen', name: 'Gemini-4-Hydrogen', contextWindow: 1_000_000, maxTokens: 65_536 },
+  { id: 'gemini-4-argon', name: 'Gemini-4-Argon', contextWindow: 1_000_000, maxTokens: 65_536 },
+  { id: 'glm-5.4', name: 'GLM-5.4', contextWindow: 1_000_000, maxTokens: 32_768 },
+  { id: 'step-5', name: 'Step-5', contextWindow: 1_000_000, maxTokens: 64_000 },
 ]
 
 /**
@@ -264,6 +261,27 @@ export class WorkBuddyCatalog {
   private enabled = true
 
   /**
+   * Why the current roster is a PARTIAL answer, when it is one.
+   *
+   * ISSUE #288. The international region reads two product documents that
+   * publish different rosters, so a refused read is answered from the other
+   * one and the answer is missing rows the upstream does publish. That roster
+   * used to be presented as if it were the whole truth — filtered by the
+   * user's own selection, so a rate limit could leave the model picker with
+   * one row and no explanation.
+   *
+   * The flag is what lets the card say "the directory is degraded, this part is
+   * the saved snapshot" instead of leaving the user to guess. It is process
+   * state, like the load level: a fact about this minute, never persisted.
+   *
+   * CLEARED by a fresh upstream read that was NOT degraded, and KEPT by a
+   * derivation (`origin: 'derived'`), because a roster derived from a degraded
+   * read is still degraded — re-deriving it on a settings change must not
+   * quietly promote a partial answer into a complete one.
+   */
+  private degraded: WorkBuddyCatalogDegradation | undefined
+
+  /**
    * @param region Seeds the static fallback for this region; each region's
    * provider must never serve the other region's roster before its first
    * live refresh lands.
@@ -361,12 +379,35 @@ export class WorkBuddyCatalog {
    * landed — and the list it passes then is the static fallback. Letting that
    * count as live is what re-opened issue #32 (see {@link hasLiveRoster}).
    *
+   * `degraded` says the upstream answer was a PARTIAL one (issue #288) — a
+   * refused product document, answered from the other one. It is accepted
+   * ONLY on an `upstream` write: a derivation inherits the degradation it was
+   * derived from, so it cannot clear it and cannot invent one.
+   *
    * The default is `'upstream'` so every pre-existing call site keeps meaning
    * what it meant; only the re-derivation path opts into `'derived'`.
    */
-  set(models: readonly WorkBuddyModelInfo[], origin: 'upstream' | 'derived' = 'upstream'): void {
+  set(
+    models: readonly WorkBuddyModelInfo[],
+    origin: 'upstream' | 'derived' = 'upstream',
+    degraded?: WorkBuddyCatalogDegradation,
+  ): void {
     if (models.length === 0) throw new Error('workbuddy model catalog cannot be empty')
-    if (origin === 'upstream') this.live = true
+    if (origin === 'upstream') {
+      this.live = true
+      this.degraded = degraded
+    }
     this.models = models.map(model => ({ ...model }))
+  }
+
+  /**
+   * Why the current roster is partial, when it is.
+   *
+   * Absent means "the roster is the upstream's whole offer" — which is the
+   * answer to "can I tell the user the list is complete?", not a claim that
+   * the upstream was reachable at this very moment.
+   */
+  degradation(): WorkBuddyCatalogDegradation | undefined {
+    return this.degraded
   }
 }

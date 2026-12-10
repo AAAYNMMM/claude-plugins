@@ -16,6 +16,7 @@ import {
   applyGatewayToSettings,
   cleanupLegacyClaudeCommands,
   getGatewayPluginState,
+  isGatewayEntryActive,
   loadGatewayConfig,
   logMessage,
   restoreOriginalClaudeProvider,
@@ -39,18 +40,17 @@ const GATEWAY_OP_LOCK = join(DATA_DIR, 'gateway-op.lock')
 const command = process.argv[2] ?? 'serve'
 
 /**
- * 全量使用 Claude Sonnet 槽位别名池：
- * 优先占用官方目录及 CLI 零警告 Sonnet 槽位（claude-sonnet-5-5 / 5 / 4-6 / 4-5-20250929），
- * 其余模型顺位分配 2 位数版本号槽位（claude-sonnet-5-6 .. 5-99、6-0 .. 6-99），
- * 完全符合桌面端校验正则且彻底避开特定系列配额与拦截限制。
+ * 全量使用 Claude Fable 槽位别名池：
+ * 优先占用官方目录 Fable 槽位（claude-fable-5 / 5-1 / 5-2），
+ * 其余模型顺位分配版本号槽位（claude-fable-5-3 .. 5-99、claude-fable-6-0 .. 6-99），
+ * 完全符合桌面端校验正则，且 Fable 族不受 Sonnet 系列配额与拦截限制影响。
  */
 const COMPLIANT_ALIASES: string[] = [
-  'claude-sonnet-5-5',
-  'claude-sonnet-5',
-  'claude-sonnet-4-6',
-  'claude-sonnet-4-5-20250929',
-  ...Array.from({ length: 94 }, (_, i) => `claude-sonnet-5-${i + 6}`),
-  ...Array.from({ length: 100 }, (_, i) => `claude-sonnet-6-${i}`),
+  'claude-fable-5',
+  'claude-fable-5-2',
+  'claude-fable-5-1',
+  ...Array.from({ length: 97 }, (_, i) => `claude-fable-5-${i + 3}`),
+  ...Array.from({ length: 100 }, (_, i) => `claude-fable-6-${i}`),
 ]
 
 /**
@@ -119,7 +119,21 @@ function stopGatewayDaemons(port: number): void {
 /**
  * 启动脱离父 shell 与 Job Object 的后台独立守护进程（防止一次性 CLI/插件命令退出时连带杀死网关）
  */
-function spawnDetachedGateway(serverPath: string): void {
+function spawnDetachedGateway(serverPath: string, extraEnv: Record<string, string> = {}): void {
+  // Windows 下用 CIM 创建进程不会继承本进程临时 env，因此把标记落到数据目录，由 serve 读取
+  if (Object.keys(extraEnv).length > 0) {
+    try {
+      writeFileAtomicSync(
+        join(DATA_DIR, 'spawn-flags.json'),
+        `${JSON.stringify({ env: extraEnv, at: Date.now() }, null, 2)}\n`
+      )
+    } catch {}
+  } else {
+    try {
+      rmSync(join(DATA_DIR, 'spawn-flags.json'), { force: true })
+    } catch {}
+  }
+
   if (process.platform === 'win32') {
     try {
       const nodeEsc = process.execPath.replace(/'/g, "''")
@@ -142,8 +156,26 @@ function spawnDetachedGateway(serverPath: string): void {
     detached: true,
     stdio: 'ignore',
     windowsHide: true,
+    env: { ...process.env, ...extraEnv },
   })
   child.unref()
+}
+
+/** 读取守护进程拉起时写入的一次性标记（用于 decided 是否切换用户的配置选择） */
+function readSpawnPreserveSelection(): boolean {
+  const p = join(DATA_DIR, 'spawn-flags.json')
+  try {
+    if (!existsSync(p)) return false
+    const parsed = JSON.parse(readFileSync(p, 'utf8'))
+    return parsed?.env?.AGENT_GATEWAY_PRESERVE_SELECTION === '1'
+  } catch {
+    return false
+  } finally {
+    // 一次性标记：读取后即清除，避免影响后续手动启用
+    try {
+      rmSync(p, { force: true })
+    } catch {}
+  }
 }
 
 let activeSyncPromise: Promise<Record<string, RouteConfig>> | null = null
@@ -199,9 +231,9 @@ async function doSyncGatewayRoutes(
     return 0
   })
 
-  // 动态合规 Sonnet 槽位两阶段分配：
-  // 1) 为高优先级/旗舰/快模型优先绑定官方目录 Sonnet 槽位 (claude-sonnet-5-5 / 5 / 4-6 / 4-5-20250929)；
-  // 2) 为其余所有动态模型顺位分配 claude-sonnet-5-6, claude-sonnet-5-7, ... 槽位。
+  // 动态合规 Fable 槽位两阶段分配：
+  // 1) 为高优先级/旗舰/快模型优先绑定官方目录 Fable 槽位 (claude-fable-5 / 5-1 / 5-2)；
+  // 2) 为其余所有动态模型顺位分配 claude-fable-5-3, claude-fable-5-4, ... 槽位。
   const getPreferredCandidates = (modId: string, model: { id: string; name: string; recommendedAlias?: string }): string[] => {
     const candidates: string[] = []
     if (model.recommendedAlias && COMPLIANT_ALIASES.includes(model.recommendedAlias)) {
@@ -209,11 +241,11 @@ async function doSyncGatewayRoutes(
     }
     const lower = `${model.id} ${model.name}`.toLowerCase()
     if (lower.includes('flash') || lower.includes('lite') || lower.includes('haiku')) {
-      candidates.push('claude-sonnet-5-5', 'claude-sonnet-4-6', 'claude-sonnet-4-5-20250929', 'claude-sonnet-5')
+      candidates.push('claude-fable-5-1', 'claude-fable-5', 'claude-fable-5-2')
     } else if (lower.includes('opus') || (modId === 'antigravity' && (lower.includes('argon') || lower.includes('hydrogen') || lower.includes('carbon') || lower.includes('pro')))) {
-      candidates.push('claude-sonnet-5', 'claude-sonnet-5-5', 'claude-sonnet-4-6', 'claude-sonnet-4-5-20250929')
-    } else if (lower.includes('sonnet')) {
-      candidates.push('claude-sonnet-4-6', 'claude-sonnet-5-5', 'claude-sonnet-5', 'claude-sonnet-4-5-20250929')
+      candidates.push('claude-fable-5-2', 'claude-fable-5', 'claude-fable-5-1')
+    } else if (lower.includes('sonnet') || lower.includes('pro') || lower.includes('max')) {
+      candidates.push('claude-fable-5', 'claude-fable-5-2', 'claude-fable-5-1')
     }
     return candidates
   }
@@ -264,15 +296,19 @@ async function doSyncGatewayRoutes(
     config.routes = newRoutes
     saveGatewayConfig(config)
 
-    if (options.updateClaude !== false && existsSync(ORIGINAL_PROVIDER_BACKUP)) {
+    if (options.updateClaude !== false) {
       try {
-        const res = applyGatewayToClaude(newRoutes, config.port)
+        // 守护进程拉起的网关不改变用户的配置选择；只有用户明确启用时才切到 Gateway 条目
+        const preserveFromFlag = readSpawnPreserveSelection()
+        const shouldSwitch =
+          process.env.AGENT_GATEWAY_PRESERVE_SELECTION !== '1' && !preserveFromFlag
+        const res = applyGatewayToClaude(newRoutes, config.port, undefined, ORIGINAL_PROVIDER_BACKUP, shouldSwitch)
         if (!options.silent) {
-          logMessage(`✓ 已同步更新 Claude 桌面端模型列表（共 ${res.modelCount} 个模型）`)
+          logMessage(`✓ 已同步网关配置条目「Gateway」（共 ${res.modelCount} 个模型）`)
         }
       } catch (err: any) {
         if (!options.silent) {
-          logMessage(`提示: 更新桌面端配置失败: ${err.message}`)
+          logMessage(`提示: 同步网关配置条目失败: ${err.message}`)
         }
       }
     }
@@ -298,30 +334,88 @@ function safeLoadConfigForCleanup(): GatewayConfig {
       port: 43119,
       token: '',
       authMode: 'loopback',
-      defaultModel: 'claude-sonnet-5-5',
-      smallModel: 'claude-sonnet-4-6',
+      defaultModel: 'claude-fable-5',
+      smallModel: 'claude-fable-5-1',
       routes: {},
       passthrough: {},
     }
   }
 }
 
+/**
+ * 停止配置切换守护进程（watch 模式），避免关闭网关后守护立刻重新拉起
+ */
+function stopConfigWatcherDaemon(): void {
+  const lockFile = join(DATA_DIR, 'config-watcher.pid')
+  try {
+    if (existsSync(lockFile)) {
+      const pid = Number(readFileSync(lockFile, 'utf8').trim())
+      if (Number.isFinite(pid) && pid > 0 && pid !== process.pid) {
+        try {
+          process.kill(pid, 'SIGTERM')
+        } catch {}
+      }
+      rmSync(lockFile, { force: true })
+    }
+  } catch {}
+}
+
+/**
+ * 启动配置切换守护进程（脱离父进程，独立于网关本体）
+ */
+function ensureConfigWatcherDaemon(selfPath: string): void {
+  const marker = join(DATA_DIR, 'config-watcher.pid')
+  try {
+    if (existsSync(marker)) {
+      const pid = Number(readFileSync(marker, 'utf8').trim())
+      if (Number.isFinite(pid) && pid > 0) {
+        try {
+          process.kill(pid, 0)
+          return // 守护进程仍在运行
+        } catch {}
+      }
+    }
+  } catch {}
+
+  try {
+    const child = spawn(process.execPath, [selfPath, 'watch'], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+    if (child.pid) {
+      try {
+        writeFileAtomicSync(marker, String(child.pid))
+      } catch {}
+    }
+    child.unref()
+  } catch {}
+}
+
 async function main() {
+  // 0.0 配置切换守护：常驻监听 Claude 配置库，选中「Gateway」即自动启用网关
+  if (command === 'watch') {
+    await runConfigSwitchWatcher()
+    return
+  }
+
+  // 0.05 拉起守护后立即退出（供 SessionStart 钩子使用，不阻塞会话启动）
+  if (command === 'watch-detach') {
+    ensureConfigWatcherDaemon(fileURLToPath(import.meta.url))
+    process.exit(0)
+  }
+
   // 0.1 一键关闭网关并还原用户配置里的原本上游地址（保留用户自配模型），优先执行避免损坏 config 阻塞关闭
   if (command === 'off' || command === 'disable') {
     await withFileLock(GATEWAY_OP_LOCK, async () => {
       const cfg = safeLoadConfigForCleanup()
       process.stdout.write('正在关闭 agent-gateway 网关并还原用户配置...\n')
       stopGatewayDaemons(cfg.port)
+      // 同时结束配置切换守护进程，避免它立刻又把网关拉起来
+      stopConfigWatcherDaemon()
       cleanupLegacyClaudeCommands()
 
-      let pluginDisabled = false
       let settingsRestored = false
-      try {
-        pluginDisabled = setGatewayPluginEnabled(false)
-      } catch (err: any) {
-        process.stdout.write(`  警告: 关闭插件状态失败: ${err?.message ?? String(err)}\n`)
-      }
       try {
         settingsRestored = restoreOriginalSettings(cfg.token, cfg.passthrough?.settingsBaseUrl)
       } catch (err: any) {
@@ -330,9 +424,9 @@ async function main() {
 
       try {
         restoreOriginalClaudeProvider(cfg.passthrough?.deepseekBaseUrl)
-        const extras = [settingsRestored ? 'CLI settings.json' : '', pluginDisabled ? '插件状态已关闭' : ''].filter(Boolean)
-        process.stdout.write(`✓ 已移除网关注入条目并还原用户配置${extras.length ? `（${extras.join('，')}）` : ''}！\n`)
-        process.stdout.write(`  提示: 若当前正在桌面端中使用网关，请开启新会话或重启 Claude 桌面端使其生效。\n\n`)
+        const extras = [settingsRestored ? 'CLI settings.json' : ''].filter(Boolean)
+        process.stdout.write(`✓ 已切回你的配置，「Gateway」条目保留可随时切回${extras.length ? `（${extras.join('，')}）` : ''}！\n`)
+        process.stdout.write(`  提示: 网关服务已停止；重新在 Claude 配置列表选中「Gateway」即可再次启用。\n\n`)
       } catch (err: any) {
         process.stdout.write(`  提示: ${err?.message ?? String(err)}\n\n`)
       }
@@ -466,12 +560,12 @@ async function main() {
       const latestConfig = loadGatewayConfig()
       const routesToApply = freshRoutes && Object.keys(freshRoutes).length > 0 ? freshRoutes : latestConfig.routes
       const routeAliases = Object.keys(routesToApply)
-      const primaryAlias = routeAliases[0] ?? 'claude-sonnet-5-5'
+      const primaryAlias = routeAliases[0] ?? 'claude-fable-5'
       const smallAlias =
         routeAliases.find((a) => routesToApply[a]?.targetModel?.toLowerCase().includes('flash')) ??
         routeAliases[1] ??
         routeAliases[0] ??
-        'claude-sonnet-4-6'
+        'claude-fable-5-1'
 
       try {
         applyGatewayToSettings(latestConfig.port, latestConfig.token, primaryAlias, smallAlias)
@@ -484,10 +578,10 @@ async function main() {
       try {
         const res = applyGatewayToClaude(routesToApply, latestConfig.port)
         if (!isSilent) {
-          process.stdout.write(`\n✓ agent-gateway 网关已成功开启并隔离切换用户配置！\n`)
+          process.stdout.write(`\n✓ agent-gateway 网关已开启，「Gateway」配置已切换到生效状态\n`)
           process.stdout.write(`  网关监听: http://127.0.0.1:${latestConfig.port}\n`)
-          process.stdout.write(`  已写入模型: ${res.modelCount} 个（原始配置已隔离备份）\n`)
-          process.stdout.write(`  提示: 若当前 Claude 桌面端正在运行，重启桌面端即可生效最新模型。\n\n`)
+          process.stdout.write(`  已写入模型: ${res.modelCount} 个\n`)
+          process.stdout.write(`  说明: 你的原配置未被修改；在 Claude 配置列表中切回原配置即停用网关。\n\n`)
         }
       } catch (err: any) {
         if (!isSilent) {
@@ -495,6 +589,11 @@ async function main() {
           process.stdout.write(`  桌面端接入提示: ${err?.message ?? String(err)}\n\n`)
         }
       }
+
+      // 拉起配置切换守护：之后在 Claude 里切换配置即可开关网关
+      try {
+        ensureConfigWatcherDaemon(selfPath)
+      } catch {}
       },
       { timeoutMs: 30_000 }
     )
@@ -582,10 +681,16 @@ async function main() {
     process.exit(0)
   }
 
-  // 4. 默认命令：serve（严格跟随 Claude 桌面端生命周期：桌面端打开时运行，彻底退出或插件禁用时彻底关闭）
+  // 4. 默认命令：serve（跟随 Claude 桌面端生命周期；配置切换才是网关开关）
   removeWindowsStartupScripts()
   const initialPluginState = getGatewayPluginState()
-  if (!initialPluginState.indeterminate && initialPluginState.disabled) {
+  // 新的开关语义：Claude 配置选中「Gateway」即代表启用网关。
+  // 因此只有"插件被禁用 + 配置未选中 Gateway"时才真正退出，避免切换配置无法启用。
+  let gatewaySelected = false
+  try {
+    gatewaySelected = isGatewayEntryActive()
+  } catch {}
+  if (!initialPluginState.indeterminate && initialPluginState.disabled && !gatewaySelected) {
     logMessage('检测到 Claude 桌面端已禁用 agent-gateway 插件，正在还原配置并退出网关...')
     try {
       restoreOriginalSettings(config.token, config.passthrough?.settingsBaseUrl)
@@ -687,6 +792,17 @@ async function main() {
     exitConfirmPolls: 2,
     initialRunning: initialClaudeRunning ?? true,
     checkPluginState: () => getGatewayPluginState(initialPluginState.registered),
+    // 用户切换 Claude 配置列表即可启用/停用网关：切离「Gateway」时自动停机
+    checkGatewayEntryActive: () => {
+      try {
+        return isGatewayEntryActive()
+      } catch {
+        return null
+      }
+    },
+    onGatewayEntryDeselected: () => {
+      void shutdown(false)
+    },
     onClaudeStart: () => {
       const st = getGatewayPluginState(initialPluginState.registered)
       if (!st.indeterminate && !st.disabled) {
@@ -704,6 +820,65 @@ async function main() {
 
   process.on('SIGINT', () => void shutdown(false))
   process.on('SIGTERM', () => void shutdown(false))
+}
+
+/**
+ * 配置切换守护模式（watch）：
+ * 常驻后台、轻量轮询 Claude 配置库。用户在 Claude 配置列表里选中「Gateway」时自动拉起网关，
+ * 切离「Gateway」时自动停用。这样"切换配置"本身就是网关开关，无需任何额外操作。
+ */
+async function runConfigSwitchWatcher(): Promise<void> {
+  const INTERVAL_MS = 2000
+  // 从"未知"开始，确保启动时就按当前配置状态校正一次（选中 Gateway 则拉起网关）
+  let lastActive: boolean | null = null
+
+  const isGatewayUp = async (port: number): Promise<boolean> => {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(800) })
+      return res.ok
+    } catch {
+      return false
+    }
+  }
+
+  const enableGateway = (selfPath: string, port: number): void => {
+    try {
+      logMessage(`检测到 Claude 配置选中「Gateway」，正在启动网关 (端口 :${port})...`)
+      // 守护拉起的网关保持用户当前配置选择，不强行切 appliedId
+      spawnDetachedGateway(selfPath, { AGENT_GATEWAY_PRESERVE_SELECTION: '1' })
+    } catch (err: any) {
+      logMessage(`切换检测：启动网关失败: ${err?.message ?? String(err)}`)
+    }
+  }
+
+  const tickOnce = async (): Promise<void> => {
+    let active: boolean | null = null
+    try {
+      active = isGatewayEntryActive()
+    } catch {
+      active = null
+    }
+    if (active === null) return
+
+    if (active) {
+      const cfg = loadGatewayConfig()
+      // 只要选中 Gateway 而网关没在跑，就拉起（不依赖 lastActive，避免漏掉首次）
+      if (!(await isGatewayUp(cfg.port))) {
+        enableGateway(fileURLToPath(import.meta.url), cfg.port)
+      }
+    }
+    lastActive = active
+  }
+
+  await tickOnce()
+  // 注意：不要 unref，否则进程没有存活的 handle 会立即退出
+  setInterval(() => {
+    void tickOnce()
+  }, INTERVAL_MS)
+
+  // 常驻：保持进程存活，直到收到停止信号
+  process.on('SIGTERM', () => process.exit(0))
+  process.on('SIGINT', () => process.exit(0))
 }
 
 main().catch((err) => {

@@ -28,7 +28,7 @@
  */
 
 import type { WorkBuddyCredential } from './auth.ts'
-import { classifyUpstreamError } from './upstream.ts'
+import { classifyUpstreamError, isGatewayAuthRejection } from './upstream.ts'
 
 /**
  * How long to bench a MODEL that answered 14003 with no stated time.
@@ -201,6 +201,13 @@ export type WorkBuddyProbeOutcome =
    */
   | 'account-restricted'
   | 'channel-rejected'
+  /**
+   * `11102 service info not found`: the tested MODEL id is no longer served
+   * upstream (issue #379). Like `channel-rejected`, this is a fact about the
+   * request/model, not the credential — every account would get it, so the pool
+   * must not exclude anyone for it.
+   */
+  | 'model-not-found'
   | 'unavailable'
   | 'not-found'
   | 'failed'
@@ -359,7 +366,8 @@ export function parseUpstreamResetAt(message: string): number | undefined {
 }
 
 /**
- * The cooldown the upstream stated, if it stated one.
+ * The upstream reset metadata, if stated. A credit-package refresh timestamp
+ * is retained for diagnostics; it is not a minimum wait or recovery evidence.
  *
  * Three sources, in order of authority:
  *
@@ -370,13 +378,13 @@ export function parseUpstreamResetAt(message: string): number | undefined {
  *    this service: a 429 from the Chinese gateway carries code 6004 and a
  *    `将在 … 重置` sentence, with no `Retry-After` header at all.
  * 3. The region's monthly quota refresh point, but ONLY for an out-of-credit
- *    outcome. A quota that resets at a known time is the one case where "when
- *    can I use this again" has a real answer even without a header — and it is
- *    the answer for the most common real limit on this service.
+ *    outcome. Check-in or a purchase can replenish credits earlier, so callers
+ *    must not render this metadata as a recovery countdown or release the
+ *    account when the timestamp passes.
  *
- * A limited outcome with none of the three returns `{}`, which the card renders
- * as "the upstream did not say when". That remains the honest answer for a
- * genuinely timeless failure; inventing a number here would be pure fiction.
+ * A limited outcome with none of the three returns `{}`. Rate-limit views state
+ * that no time was given; credit-exhaustion views name the replenishment action
+ * instead. Neither view invents a countdown.
  *
  * An `ok` outcome ALWAYS returns `{}`, whatever headers or body came with it.
  * A successful probe has already answered "can this account serve right now?"
@@ -440,6 +448,16 @@ export function outcomeOfFailure(status: number, body: string): WorkBuddyProbeOu
     const kind = classifyUpstreamError(status, body)
     if (kind === 'policy_reject') return 'policy-rejected'
     if (kind === 'account_restricted') return 'account-restricted'
+    // ISSUE #305: `session_dead` (business JSON carrying 12153 /
+    // "Offline user session not found") IS a conclusive revocation. But a bare
+    // APISIX/openresty HTML 401 only says the gateway refused at the EDGE —
+    // the same token can answer 200 on /v2/plugin/account and billing — so it
+    // must NOT be filed as a permanent credential rejection. Treat it as a
+    // transient failure with a cooldown instead; the account self-heals on the
+    // next successful probe. A 401/403 WITHOUT a gateway marker keeps the old
+    // verdict (an opaque auth refusal is still an auth refusal).
+    if (kind === 'session_dead') return 'credential-rejected'
+    if (isGatewayAuthRejection(status, body)) return 'failed'
     return 'credential-rejected'
   }
   switch (classifyUpstreamError(status, body)) {
@@ -449,6 +467,7 @@ export function outcomeOfFailure(status: number, body: string): WorkBuddyProbeOu
     case 'session_dead': return 'credential-rejected'
     case 'account_restricted': return 'account-restricted'
     case 'channel_reject': return 'channel-rejected'
+    case 'model_not_found': return 'model-not-found'
     case 'not_found': return 'not-found'
     default: return status === 0 || status >= 500 ? 'unavailable' : 'failed'
   }

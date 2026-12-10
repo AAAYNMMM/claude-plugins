@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/dist/server.js\" on --silent"
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/dist/server.js\" watch-detach"
           }
         ]
       }

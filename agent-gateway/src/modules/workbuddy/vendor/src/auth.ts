@@ -35,7 +35,8 @@ import { dirname, join, posix, resolve } from 'node:path'
 import { resolveDshHome, withFileLock, writeFileAtomic } from './host-peers.ts'
 import { isEncryptedFieldWrapper, openEncryptedField, readAtRestKey, WORKBUDDY_APP_EXECUTABLE_ENV } from './at-rest.ts'
 import { protectCredentialDirectory } from './windows-acl.ts'
-import { regionOf, type WorkBuddyRefreshOutcome, type WorkBuddyRegion } from './upstream.ts'
+import { resolveHostEnvironment, type HostEnvironment } from './host-environment.ts'
+import { isCredentialRejectedError, regionOf, type WorkBuddyRefreshOutcome, type WorkBuddyRegion } from './upstream.ts'
 
 /** Normalized WorkBuddy credential, timestamps in epoch milliseconds. */
 export interface WorkBuddyCredential {
@@ -682,14 +683,20 @@ const OPENHARMONY_USER_HOME = '/storage/Users/currentUser'
  *
  * `platform`, `home`, and `env` are injectable so the platform branches are
  * testable on any host without touching a real machine.
+ *
+ * `host` 是「外部安装可达性」的解析点（issue #334）。WSL 里执行平台是 Linux，
+ * 而桌面端装在 Windows 侧，凭据目录也就不在 Linux 的 XDG 目录里。既有分支保持
+ * 原样，宿主侧候选**追加在它们之后**：非 WSL 机器上一个字节都不变，WSL 机器上
+ * 先看 Linux 目录、再看 Windows 目录。
  */
 export function defaultDesktopAuthDirs(
   platform: DesktopAuthPlatform = process.platform,
   home: string = homedir(),
   env: NodeJS.ProcessEnv = process.env,
+  host: HostEnvironment = resolveHostEnvironment({ platform, env }),
 ): string[] {
   if (platform === 'darwin') {
-    return [join(home, 'Library', 'Application Support', 'CodeBuddyExtension', 'Data', 'Public', 'auth')]
+    return [posix.join(home, 'Library', 'Application Support', 'CodeBuddyExtension', 'Data', 'Public', 'auth')]
   }
   if (platform === 'win32') {
     const local = nonEmptyEnv(env['LOCALAPPDATA']) ?? join(home, 'AppData', 'Local')
@@ -736,12 +743,16 @@ export function defaultDesktopAuthDirs(
      *
      * 两个目录都不存在时与以前一致：扫不到，回落 `WORKBUDDY_AUTH_FILE`。
      */
-    const config = nonEmptyEnv(env['XDG_CONFIG_HOME']) ?? join(home, '.config')
-    const data = nonEmptyEnv(env['XDG_DATA_HOME']) ?? join(home, '.local', 'share')
-    return [
-      join(config, 'CodeBuddyExtension', 'Data', 'Public', 'auth'),
-      join(data, 'CodeBuddyExtension', 'Data', 'Public', 'auth'),
+    const config = nonEmptyEnv(env['XDG_CONFIG_HOME']) ?? posix.join(home, '.config')
+    const data = nonEmptyEnv(env['XDG_DATA_HOME']) ?? posix.join(home, '.local', 'share')
+    const dirs = [
+      posix.join(config, 'CodeBuddyExtension', 'Data', 'Public', 'auth'),
+      posix.join(data, 'CodeBuddyExtension', 'Data', 'Public', 'auth'),
     ]
+    // WSL：桌面端在 Windows 侧，凭据也写在那边的 CodeBuddyExtension 目录里。
+    // 非 WSL 时 `host` 是 native，这里追加的是空数组。
+    dirs.push(...host.desktopAuthDirs())
+    return dirs
   }
   return []
 }
@@ -1724,12 +1735,8 @@ export class WorkBuddyCredentialStore {
           return
         }
       }
-      try {
-        await writeVaultEntry(dir, id, credential)
-        entries.set(id, { credential: { ...credential, source: 'dsh' }, refreshedAtMs: Date.now() })
-      } catch {
-        // Vault entry write contention/lock timeout must not abort credential discovery.
-      }
+      await writeVaultEntry(dir, id, credential)
+      entries.set(id, { credential: { ...credential, source: 'dsh' }, refreshedAtMs: Date.now() })
     }
     for (const [id, entry] of entries) {
       if (!this.matchesRegion(entry.credential.domain)) continue
@@ -1750,11 +1757,24 @@ export class WorkBuddyCredentialStore {
       // the app's older token here would resurrect it on every restart and
       // refresh again each time. This is the case that closes that loop; a
       // merely "longer-lived" vault copy still does not displace a live read.
+      //
+      // ISSUE #316 (2026-11-27): a NON-live desktop file is a timestamped
+      // BACKUP, and the upstream has revoked those tokens even though their
+      // stored `expiresAt` still advertises a far-future date (2027 on the
+      // reported machine). Comparing expiry here made a dead 2027 snapshot beat
+      // a working vault copy — the account then got an HTML 401 until the
+      // snapshots were moved away. A backup's `expiresAt` is therefore not a
+      // trustworthy ordering signal against a vault entry: the vault is the
+      // plugin's own validated/refreshable copy, so it wins over ANY non-live
+      // desktop file regardless of advertised expiry. Live sign-ins are still
+      // untouched (the `fileRank !== 0` guard), so the normal "app is signed in
+      // and current" path keeps its priority.
       if (existing === undefined) {
         scan.set(id, entry.credential)
       } else if (entry.refreshedFrom !== undefined && entry.refreshedFrom === authFileName(existing.filePath)) {
         scan.set(id, entry.credential)
-      } else if (fileRank(existing.filePath) !== 0 && entry.credential.expiresAtMs > existing.expiresAtMs) {
+      } else if (fileRank(existing.filePath) !== 0) {
+        // The scan found only a backup; the vault's validated copy wins.
         scan.set(id, entry.credential)
       }
     }
@@ -1946,6 +1966,39 @@ export class WorkBuddyCredentialStore {
   async credentialFor(accountId: string): Promise<WorkBuddyCredential | undefined> {
     const credentials = await this.readAll()
     return credentials.find(credential => workbuddyAccountId(credential) === accountId)
+  }
+
+  /**
+   * A credential for ONE account, usable for an upstream call: refreshed on
+   * demand, WITHOUT changing the region's selection (issue #373).
+   *
+   * `credentialFor()` is deliberately read-only (recovery probes need to test
+   * another account without touching the selected one), and `resolve()` only
+   * ever refreshes the CURRENT account. Batch paths (check-in, pool probe,
+   * growth redeem, credits) address arbitrary members through `credentialFor`,
+   * so an EXPIRED token was sent straight upstream and refused at the edge —
+   * while the local file already carried the expiry and a refresh token. This
+   * seam adds "refreshed on demand" without the selection side effect: a
+   * refresh writes the vault entry for THAT account, never `accounts.<region>`.
+   *
+   * Per-account inflight de-dupes concurrent refreshes of the same account; it
+   * is a MAP, not `resolve()`'s single slot, because a batch can refresh many
+   * accounts at once. A refresh failure rejects here — callers already wrap the
+   * read in try/catch and file it as that one account's failed row.
+   */
+  private readonly refreshByAccount = new Map<string, Promise<WorkBuddyCredential>>()
+
+  async credentialForUse(accountId: string): Promise<WorkBuddyCredential | undefined> {
+    const credential = await this.credentialFor(accountId)
+    if (credential === undefined || !this.needsRefresh(credential)) return credential
+    let task = this.refreshByAccount.get(accountId)
+    if (task === undefined) {
+      task = this.refreshNow(credential).finally(() => {
+        this.refreshByAccount.delete(accountId)
+      })
+      this.refreshByAccount.set(accountId, task)
+    }
+    return await task
   }
 
   /** The credential to send upstream: {@link current}, refreshed on demand. */
@@ -2261,6 +2314,18 @@ export class WorkBuddyCredentialStore {
       return refreshed
     } catch (error: unknown) {
       if (credential.expiresAtMs > Date.now() + 30_000) return credential
+      // A refresh whose upstream said 401/403 is the SAME credential refusal as
+      // a credits read that said 401 — the token the app stored is no longer
+      // accepted, and re-signing in changes nothing until the user does so. The
+      // card classifies `WorkBuddyCredentialRejectedError` into actionable
+      // "switch account / sign in again" advice, but only while the marker
+      // survives. Wrapping it in a plain Error here used to strip that marker,
+      // so a rejected CN token fell through to the generic signed-out branch:
+      // the card hid every account (issue #285, "国内版不显示账号") while the
+      // export dialog still showed them, and the model picker read "未登录".
+      // Re-throw the ORIGINAL error so its code survives the module boundary;
+      // other refresh failures keep the existing expiry-plus-remedy message.
+      if (isCredentialRejectedError(error)) throw error
       throw new Error(
         `workbuddy: token refresh failed and the access token is expired (${String(error)});`
         + ' open the WorkBuddy desktop app once to sign in again',

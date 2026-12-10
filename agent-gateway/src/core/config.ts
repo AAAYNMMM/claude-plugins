@@ -14,6 +14,8 @@ export const STATUS_FILE = join(DATA_DIR, 'status.json')
 export const LOG_FILE = join(DATA_DIR, 'gateway.log')
 export const ORIGINAL_PROVIDER_BACKUP = join(DATA_DIR, 'original-provider.json')
 export const ORIGINAL_SETTINGS_ENV_BACKUP = join(DATA_DIR, 'original-settings-env.json')
+/** 启用网关前用户正在使用的配置条目 id（关闭时据此切回） */
+export const PREVIOUS_APPLIED_ID_FILE = join(DATA_DIR, 'previous-applied-provider.json')
 export const CLAUDE_SETTINGS_PATH = join(homedir(), '.claude', 'settings.json')
 export const CLAUDE_INSTALLED_PLUGINS_PATH = join(homedir(), '.claude', 'plugins', 'installed_plugins.json')
 export const CLAUDE_COMMANDS_DIR = join(homedir(), '.claude', 'commands')
@@ -55,8 +57,8 @@ export function createDefaultConfig(): GatewayConfig {
     port: 43119,
     token: randomBytes(24).toString('hex'),
     authMode: 'loopback',
-    defaultModel: 'claude-sonnet-5-5',
-    smallModel: 'claude-sonnet-4-6',
+    defaultModel: 'claude-fable-5',
+    smallModel: 'claude-fable-5-1',
     routes: {},
     passthrough: {
       deepseekBaseUrl: 'https://api.deepseek.com/anthropic',
@@ -175,20 +177,54 @@ export function getClaudeLibraryDir(): string {
   return join(local, 'Claude-3p', 'configLibrary')
 }
 
-/** 当前生效的 Claude 桌面端配置条目路径 */
-export function getActiveClaudeProviderPath(): string | null {
-  const libDir = getClaudeLibraryDir()
+/** 网关独立配置条目的固定 id（跨会话稳定，切换配置时不会重复创建） */
+export const GATEWAY_PROVIDER_ENTRY_ID = 'a9f1c0de-6b1e-4c2a-9f7d-3e8b5a0c4d21'
+/** 网关独立配置条目的显示名称（出现在 Claude 配置下拉列表中） */
+export const GATEWAY_PROVIDER_ENTRY_NAME = 'Gateway'
+
+export interface ClaudeLibraryMeta {
+  appliedId?: string
+  entries?: Array<{ id?: string; name?: string }>
+  [k: string]: unknown
+}
+
+export function readClaudeLibraryMeta(libDir = getClaudeLibraryDir()): ClaudeLibraryMeta | null {
   const metaPath = join(libDir, '_meta.json')
   if (!existsSync(metaPath)) return null
   try {
-    const meta = JSON.parse(readFileSync(metaPath, 'utf8'))
-    const id = meta.appliedId
-    if (typeof id === 'string' && id) {
-      const target = join(libDir, `${id}.json`)
-      if (existsSync(target)) return target
-    }
-  } catch {}
+    const parsed = JSON.parse(readFileSync(metaPath, 'utf8'))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    return parsed as ClaudeLibraryMeta
+  } catch {
+    return null
+  }
+}
+
+/** 当前生效的 Claude 桌面端配置条目路径 */
+export function getActiveClaudeProviderPath(): string | null {
+  const libDir = getClaudeLibraryDir()
+  const meta = readClaudeLibraryMeta(libDir)
+  if (!meta) return null
+  const id = meta.appliedId
+  if (typeof id === 'string' && id) {
+    const target = join(libDir, `${id}.json`)
+    if (existsSync(target)) return target
+  }
   return null
+}
+
+/** 判断当前生效的配置是否是网关条目 */
+export function isGatewayEntryActive(libDir = getClaudeLibraryDir()): boolean {
+  const meta = readClaudeLibraryMeta(libDir)
+  return meta?.appliedId === GATEWAY_PROVIDER_ENTRY_ID
+}
+
+/** 读取除网关条目外、用户原本正在使用的配置 id（用于关闭网关时切回） */
+export function readUserAppliedEntryId(libDir = getClaudeLibraryDir()): string | undefined {
+  const meta = readClaudeLibraryMeta(libDir)
+  const id = meta?.appliedId
+  if (typeof id === 'string' && id && id !== GATEWAY_PROVIDER_ENTRY_ID) return id
+  return undefined
 }
 
 export interface ClaudeProviderModelEntry {
@@ -280,64 +316,94 @@ interface ClaudeProviderBackup {
 }
 
 /**
- * 直接更新用户 Claude 桌面端配置：保留用户所有既有凭据与自配模型，把网关映射写入当前活跃配置
+ * 更新「Gateway」独立配置条目：只刷新条目内容与 entries 登记。
+ * @param switchTo 为 true（默认）时把 appliedId 切到网关条目；为 false 时保留用户当前选择。
  */
 export function applyGatewayToClaude(
   routes: Record<string, RouteConfig>,
   port: number,
   activePathOverride?: string | null,
-  backupPath = ORIGINAL_PROVIDER_BACKUP
+  backupPath = ORIGINAL_PROVIDER_BACKUP,
+  switchTo = true
 ): {
   activePath: string
   modelCount: number
   previousBaseUrl?: string
 } {
-  const activePath = activePathOverride === undefined ? getActiveClaudeProviderPath() : activePathOverride
-  if (!activePath) {
+  const libDir = getClaudeLibraryDir()
+  const meta = readClaudeLibraryMeta(libDir)
+  if (!meta) {
     throw new Error('未找到 Claude 桌面端的配置库 (_meta.json)，请确保已安装并启动过 Claude 桌面端。')
   }
 
-  const providerConfig = JSON.parse(readFileSync(activePath, 'utf8'))
-  const previousBaseUrl =
-    typeof providerConfig.inferenceGatewayBaseUrl === 'string' &&
-    providerConfig.inferenceGatewayBaseUrl.trim() &&
-    !isLocalGatewayUrl(providerConfig.inferenceGatewayBaseUrl)
-      ? providerConfig.inferenceGatewayBaseUrl.trim()
-      : undefined
-
-  // 仅当尚未切换为 gateway（或尚无备份）时备份原始 inferenceProvider / inferenceGatewayBaseUrl / 非托管模型
-  const alreadyGateway =
-    providerConfig.inferenceProvider === 'gateway' &&
-    isLocalGatewayUrl(providerConfig.inferenceGatewayBaseUrl)
-  if (!alreadyGateway || !existsSync(backupPath)) {
-    const userModels = Array.isArray(providerConfig.inferenceModels)
-      ? providerConfig.inferenceModels.filter(
-          (m: any) => m && typeof m.name === 'string' && !isGatewayManagedModelLabel(m.labelOverride)
-        )
-      : []
-    const backup: ClaudeProviderBackup = {
-      hadInferenceProvider: 'inferenceProvider' in providerConfig,
-      inferenceProvider: providerConfig.inferenceProvider,
-      hadInferenceGatewayBaseUrl: 'inferenceGatewayBaseUrl' in providerConfig,
-      inferenceGatewayBaseUrl: providerConfig.inferenceGatewayBaseUrl,
-      inferenceModels: userModels,
-    }
-    writeFileAtomicSync(backupPath, `${JSON.stringify(backup, null, 2)}\n`)
+  // 切换前记录用户原本生效的条目，供关闭网关时切回
+  const previousAppliedId = readUserAppliedEntryId(libDir)
+  if (previousAppliedId) {
+    try {
+      writeFileAtomicSync(PREVIOUS_APPLIED_ID_FILE, `${JSON.stringify({ id: previousAppliedId }, null, 2)}\n`)
+    } catch {}
   }
 
-  // 构建模型映射条目（其中已前置保留用户原本的自配模型）
+  // 记录用户原条目的上游地址（仅供日志/提示，用户配置本身完全不动）
+  let previousBaseUrl: string | undefined
+  if (previousAppliedId) {
+    try {
+      const userPath = join(libDir, `${previousAppliedId}.json`)
+      if (existsSync(userPath)) {
+        const uc = JSON.parse(readFileSync(userPath, 'utf8'))
+        if (
+          typeof uc.inferenceGatewayBaseUrl === 'string' &&
+          uc.inferenceGatewayBaseUrl.trim() &&
+          !isLocalGatewayUrl(uc.inferenceGatewayBaseUrl)
+        ) {
+          previousBaseUrl = uc.inferenceGatewayBaseUrl.trim()
+        }
+      }
+    } catch {}
+  }
+
+  // 构建网关模型条目
   const models = Object.entries(routes).map(([alias, r]) => ({
     name: alias,
     labelOverride: r.label ?? alias,
   }))
 
-  providerConfig.inferenceGatewayBaseUrl = `http://127.0.0.1:${port}`
-  providerConfig.inferenceModels = models
-  providerConfig.inferenceProvider = 'gateway'
+  // 读取已有网关条目，保留其缓存（如原 sealed API key 结构），只更新网关字段
+  const gatewayPath = join(libDir, `${GATEWAY_PROVIDER_ENTRY_ID}.json`)
+  let gatewayConfig: Record<string, any> = {}
+  if (existsSync(gatewayPath)) {
+    try {
+      const cur = JSON.parse(readFileSync(gatewayPath, 'utf8'))
+      if (cur && typeof cur === 'object' && !Array.isArray(cur)) gatewayConfig = cur
+    } catch {}
+  }
 
-  writeFileAtomicSync(activePath, `${JSON.stringify(providerConfig, null, 2)}\n`)
+  gatewayConfig.inferenceGatewayBaseUrl = `http://127.0.0.1:${port}`
+  gatewayConfig.inferenceModels = models
+  gatewayConfig.inferenceProvider = 'gateway'
+  // 本地回环网关走 Bearer token；token 由网关自身校验，不依赖 Claude 的 sealed 凭据
+  gatewayConfig.inferenceCredentialKind = 'static'
+  gatewayConfig.inferenceGatewayAuthScheme = 'bearer'
 
-  return { activePath, modelCount: models.length, previousBaseUrl }
+  writeFileAtomicSync(gatewayPath, `${JSON.stringify(gatewayConfig, null, 2)}\n`)
+
+  // 把网关条目登记进 entries（幂等，保留用户其余条目顺序）
+  const entries = Array.isArray(meta.entries) ? [...meta.entries] : []
+  const idx = entries.findIndex((e) => e && e.id === GATEWAY_PROVIDER_ENTRY_ID)
+  if (idx >= 0) {
+    entries[idx] = { id: GATEWAY_PROVIDER_ENTRY_ID, name: GATEWAY_PROVIDER_ENTRY_NAME }
+  } else {
+    entries.push({ id: GATEWAY_PROVIDER_ENTRY_ID, name: GATEWAY_PROVIDER_ENTRY_NAME })
+  }
+
+  meta.entries = entries
+  // 仅在要求切换到网关时才改写 appliedId；否则保留用户当前选择（后台守护刷新时用）
+  if (switchTo) {
+    meta.appliedId = GATEWAY_PROVIDER_ENTRY_ID
+  }
+  writeFileAtomicSync(join(libDir, '_meta.json'), `${JSON.stringify(meta, null, 2)}\n`)
+
+  return { activePath: gatewayPath, modelCount: models.length, previousBaseUrl }
 }
 
 /**
@@ -367,87 +433,57 @@ function findLatestLegacyProviderBackup(): string | null {
 }
 
 /**
- * 关闭网关时直接编辑用户 Claude 桌面端配置：仅移除网关注入的托管条目并恢复原提供方与原上游地址，完整保留用户自配模型
+ * 关闭网关：把已应用的配置从「Gateway」条目切回用户原本的条目。
+ * 独立条目模式下不再改写用户配置内容——用户配置从头到尾保持原样。
  */
 export function restoreOriginalClaudeProvider(
   fallbackBaseUrl?: string,
   activePathOverride?: string | null,
   backupPath = ORIGINAL_PROVIDER_BACKUP
 ): { activePath: string; restored: boolean } {
-  const activePath = activePathOverride === undefined ? getActiveClaudeProviderPath() : activePathOverride
-  if (!activePath) {
+  const libDir = getClaudeLibraryDir()
+  const meta = readClaudeLibraryMeta(libDir)
+  if (!meta) {
     throw new Error('未找到 Claude 桌面端配置库。')
   }
 
-  let backup: ClaudeProviderBackup | null = null
-  if (existsSync(backupPath)) {
+  // 仅当当前生效的是网关条目时才需要切回
+  const currentlyGateway = meta.appliedId === GATEWAY_PROVIDER_ENTRY_ID
+
+  let targetId: string | undefined
+  if (existsSync(PREVIOUS_APPLIED_ID_FILE)) {
     try {
-      const raw = JSON.parse(readFileSync(backupPath, 'utf8'))
-      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-        backup = raw as ClaudeProviderBackup
+      const saved = JSON.parse(readFileSync(PREVIOUS_APPLIED_ID_FILE, 'utf8'))
+      if (typeof saved?.id === 'string' && saved.id && saved.id !== GATEWAY_PROVIDER_ENTRY_ID) {
+        targetId = saved.id
       }
     } catch {}
   }
 
-  const { upstreamBaseUrl, userModels } = extractUserProviderConfig(activePath, backupPath)
-  const providerConfig = JSON.parse(readFileSync(activePath, 'utf8'))
-
-  // 1. 恢复 inferenceProvider（避免残留 'gateway' 导致桌面端失效）
-  if (backup && 'hadInferenceProvider' in backup) {
-    if (backup.hadInferenceProvider) {
-      providerConfig.inferenceProvider = backup.inferenceProvider
-    } else {
-      delete providerConfig.inferenceProvider
-    }
-  } else if (providerConfig.inferenceProvider === 'gateway') {
-    delete providerConfig.inferenceProvider
+  // 回退：取 entries 中第一个非网关条目
+  if (!targetId) {
+    const entries = Array.isArray(meta.entries) ? meta.entries : []
+    const other = entries.find((e) => e && typeof e.id === 'string' && e.id !== GATEWAY_PROVIDER_ENTRY_ID)
+    if (other && typeof other.id === 'string') targetId = other.id
   }
 
-  // 2. 恢复 inferenceGatewayBaseUrl：优先按备份原样恢复（无自定义 URL 时删除而非硬编码 DeepSeek）
-  const backupBaseUrl =
-    typeof backup?.inferenceGatewayBaseUrl === 'string' &&
-    backup.inferenceGatewayBaseUrl.trim() &&
-    !isLocalGatewayUrl(backup.inferenceGatewayBaseUrl)
-      ? backup.inferenceGatewayBaseUrl.trim()
-      : undefined
+  // 目标条目文件必须真实存在，否则不改动，避免把 Claude 指向不存在的配置
+  const targetPath = targetId ? join(libDir, `${targetId}.json`) : null
+  const canSwitch = !!(targetId && targetPath && existsSync(targetPath))
 
-  if (backup && backup.hadInferenceGatewayBaseUrl === false) {
-    delete providerConfig.inferenceGatewayBaseUrl
-  } else {
-    const targetBaseUrl =
-      backupBaseUrl ??
-      (fallbackBaseUrl && !isLocalGatewayUrl(fallbackBaseUrl) ? fallbackBaseUrl : undefined) ??
-      upstreamBaseUrl
-
-    if (targetBaseUrl) {
-      providerConfig.inferenceGatewayBaseUrl = targetBaseUrl
-    } else if (isLocalGatewayUrl(providerConfig.inferenceGatewayBaseUrl)) {
-      delete providerConfig.inferenceGatewayBaseUrl
-    }
+  if (currentlyGateway && canSwitch) {
+    meta.appliedId = targetId
+    writeFileAtomicSync(join(libDir, '_meta.json'), `${JSON.stringify(meta, null, 2)}\n`)
   }
 
-  // 3. 仅移除网关注入模型，保留用户自配模型
-  const backupModels = Array.isArray(backup?.inferenceModels) ? backup.inferenceModels : []
-  if (Array.isArray(providerConfig.inferenceModels)) {
-    const kept = providerConfig.inferenceModels.filter(
-      (m: any) => m && !isGatewayManagedModelLabel(m.labelOverride)
-    )
-    providerConfig.inferenceModels = kept.length > 0 ? kept : (backupModels.length > 0 ? backupModels : userModels)
-  } else if (backupModels.length > 0) {
-    providerConfig.inferenceModels = backupModels
-  } else if (userModels.length > 0) {
-    providerConfig.inferenceModels = userModels
-  }
-
-  writeFileAtomicSync(activePath, `${JSON.stringify(providerConfig, null, 2)}\n`)
-
+  // 清理旧版本遗留的备份记录（不影响用户配置）
   if (existsSync(backupPath)) {
     try {
       rmSync(backupPath, { force: true })
     } catch {}
   }
 
-  return { activePath, restored: true }
+  return { activePath: canSwitch ? (targetPath as string) : join(libDir, `${GATEWAY_PROVIDER_ENTRY_ID}.json`), restored: canSwitch }
 }
 
 /**
@@ -456,8 +492,8 @@ export function restoreOriginalClaudeProvider(
 export function applyGatewayToSettings(
   port: number,
   token: string,
-  primaryModel = 'claude-sonnet-5-5',
-  smallModel = 'claude-sonnet-4-6',
+  primaryModel = 'claude-fable-5',
+  smallModel = 'claude-fable-5-1',
   settingsPath = CLAUDE_SETTINGS_PATH,
   backupPath = ORIGINAL_SETTINGS_ENV_BACKUP
 ): void {

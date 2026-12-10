@@ -208,18 +208,24 @@ function knownProbeSource(value: unknown): WorkBuddyPoolProbeSource | undefined 
  * The two writers describe the same account at different moments and carry
  * different fields:
  *
- *   - `test-batch` measures the TARGET MODEL deliberately, so it is the only
- *     writer that can produce a refresh point (`retryAtMs` with
- *     `retrySource: 'quota-refresh'`) — a time the billing side states outright.
+ *   - `test-batch` measures the TARGET MODEL deliberately, and it is the writer
+ *     that can attach the monthly refresh point (`retryAtMs` with
+ *     `retrySource: 'quota-refresh'`) — recorded as upstream evidence about the
+ *     PACKAGE's cycle, not as the moment the account becomes usable again.
  *   - `live-request` reports what a real chat request just hit. It often carries
  *     no `retryAtMs` at all (a transport blip names no time), and a spread would
- *     therefore DELETE the refresh point the probe had already resolved.
+ *     therefore DELETE that recorded point.
  *
  * Measured consequence of the spread, on a real `14018` account: the probe
  * recorded "quota refreshes 2026-11-01", the next live failure rewrote the
- * record without that field, and the pool then reported "retry in about 30
- * minutes" — putting an exhausted account back into rotation to be refused
- * again. The correct value was in the file one write earlier.
+ * record without that field, and the card then said the upstream gave no time at
+ * all — while the correct value was in the file one write earlier.
+ *
+ * NOTE that recovery no longer follows from this field: credit exhaustion is
+ * cleared by a later positive balance read, not by the timestamp passing (see
+ * `reconcilePoolCredits` and `exclusionOf`). The point is inherited because it is
+ * upstream evidence worth keeping, and losing it would silently downgrade a
+ * recorded fact to "the upstream said nothing".
  *
  * So `retryAtMs` is INHERITED when the update does not state one, and every
  * other field is the update's (the newer measurement owns `outcome`, `atMs`,
@@ -255,6 +261,18 @@ export function mergePoolProbe(
     const { retryAtMs: _dropped, ...rest } = merged
     return rest
   }
+  // ISSUE #339: a genuine transport failure is an `unavailable` row carrying an
+  // explicit short `retryAtMs` (60s). Because a timed update replaces the whole
+  // record, writing it over a CONCLUSIVE earlier verdict would throw away what
+  // that verdict knew: `out-of-credit` carries the upstream's monthly reset
+  // time, and `credential-rejected`/`account-restricted` mean "re-auth, waiting
+  // won't help". A momentary network blip during a manual "test" must not
+  // downgrade those to a 60s `unavailable` and put a spent/dead account back into
+  // rotation (#337's live path guards the same hazard at its write site).
+  const conclusive = existing.outcome === 'out-of-credit'
+    || existing.outcome === 'credential-rejected'
+    || existing.outcome === 'account-restricted'
+  if (conclusive && update.outcome === 'unavailable' && update.retryAtMs !== undefined) return existing
   if (update.retryAtMs !== undefined) return merged
   // A stored time that has already PASSED is not worth inheriting: carrying it
   // forward would date the record to a moment in the past and make the row read
@@ -300,5 +318,48 @@ export async function writePoolProbes(
   } catch {
     // Deliberately swallowed; see the function note. The pool degrades to
     // "measured a moment ago, but not remembered", never to a failed action.
+  }
+}
+
+/**
+ * 只有失败记录写入之后发起的余额查询，才能解除积分耗尽状态与 credential-rejected
+ * （#305：一次**实时** fetchCredits 拿到正余额，证明这把 token 被上游接受，
+ * 直接证伪之前的「token 被拒」结论；而网关 HTML 401 可能只是某条路由被拒）。
+ * 持锁重读可避免较早的查询结果覆盖并发请求刚记录的新失败；其他异常保持原样。
+ * 删除失败记录只表示余额恢复/凭据可用，不会伪造一次成功的模型测试。
+ * 恢复后界面会显示“未测试”：这里删除的是最近失败记录，存储结构没有保留此前
+ * 成功测试的历史，余额到账也不能证明某个模型可用；再次测试才会产生新的结论。
+ */
+export async function reconcilePoolCredits(
+  region: WorkBuddyRegion,
+  readings: readonly { accountId: string, startedAtMs: number, total: number }[],
+): Promise<Readonly<Record<string, WorkBuddyPoolProbe>>> {
+  const path = workbuddyPoolStorePath(region)
+  try {
+    return await withFileLock(path, async () => {
+      const probes = await readPoolProbes(region)
+      let changed = false
+      for (const reading of readings) {
+        const probe = probes[reading.accountId]
+        // ISSUE #305: a positive balance proves the token was ACCEPTED by the
+        // upstream on this very request, which disproves a previous
+        // `credential-rejected` verdict just as it disproves `out-of-credit`.
+        // The probe's own timestamp guard still applies: a rejection recorded
+        // AFTER this reading is not cleared by an older balance.
+        if (probe?.outcome !== 'out-of-credit' && probe?.outcome !== 'credential-rejected') continue
+        if (probe.atMs >= reading.startedAtMs) continue
+        if (!Number.isFinite(reading.total) || reading.total <= 0) continue
+        delete probes[reading.accountId]
+        changed = true
+      }
+      if (changed) {
+        const document: PoolDocument = { version: STORE_FORMAT_VERSION, probes }
+        await writeFileAtomic(path, `${JSON.stringify(document, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+      }
+      return probes
+    })
+  } catch {
+    // 写入失败时保留磁盘中的状态，不将未保存的恢复结果用于选号。
+    return readPoolProbes(region)
   }
 }

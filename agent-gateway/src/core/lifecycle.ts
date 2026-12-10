@@ -169,9 +169,13 @@ export interface ClaudeLifecycleMonitorOptions {
   initialRunning?: boolean
   checkProcess?: () => Promise<boolean | null>
   checkPluginState: () => GatewayPluginState
+  /** 检查 Claude 配置列表中当前生效的条目是否为网关条目；返回 null 表示无法判定 */
+  checkGatewayEntryActive?: () => boolean | null
   onClaudeStart?: () => void
   onClaudeExit: () => void
   onPluginDisabled: () => void
+  /** 用户把 Claude 配置从「Gateway」切回其他配置时触发（应停止网关服务） */
+  onGatewayEntryDeselected?: () => void
   log?: (msg: string) => void
 }
 
@@ -224,6 +228,17 @@ export function createClaudeLifecycleMonitor(options: ClaudeLifecycleMonitorOpti
 
       const running = await checkProcess()
       if (stopped) return
+
+      // 配置切换感知：用户在 Claude 中从「Gateway」切到别的配置 => 停止网关服务
+      if (options.checkGatewayEntryActive && options.onGatewayEntryDeselected) {
+        const active = options.checkGatewayEntryActive()
+        if (active === false) {
+          stopped = true
+          options.log?.('检测到 Claude 配置已切离「Gateway」，正在停止网关服务...')
+          options.onGatewayEntryDeselected()
+          return
+        }
+      }
 
       if (running === true) {
         consecutiveMissing = 0

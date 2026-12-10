@@ -40,7 +40,6 @@ export const NATIVE_MODALITY_BY_MODEL_ID: Readonly<Record<string, 'text' | 'mult
   'glm-5.2': 'text',
   'glm-5.3': 'text',
   'hy3': 'text',
-  'hy4-preview': 'text',
   // ── Documented native multimodal ──
   'deepseek-v4.1-flash': 'multimodal',
   'glm-5.3-flash': 'multimodal',
@@ -49,6 +48,35 @@ export const NATIVE_MODALITY_BY_MODEL_ID: Readonly<Record<string, 'text' | 'mult
   'kimi-k2.7': 'multimodal',
   'kimi-k3-1': 'multimodal',
   'minimax-m3': 'multimodal',
+  // ── Hy4 (GA, released 2026-11-04) ──
+  // The Hy4 GA release introduced vision into the family — it is the first Hy4
+  // that reads images, and it is NOT the same model the table used to carry as
+  // `hy4-preview: text`. That entry is GONE from the live roster and its
+  // classification must not be inherited by the GA ids: `hy4-preview` was the
+  // PREVIEW build, documented `pipeline_tag: text-generation` on its model card,
+  // and the whole reason this table keys on EXACT ids is that a family
+  // relationship would have carried that `text` verdict onto the GA model that
+  // does read images.
+  //
+  // EVIDENCE (measured 2026-11-13, CN gateway, this build's own credentials):
+  // both ids below answer an image question correctly — a 512x512 red PNG asked
+  // for its dominant color returns "Red" (`content`, not just reasoning), where
+  // the prompt carries the image as `image_url` with a base64 data URL. The
+  // catalog agrees and says it in words: both are `name: "Hy4"` with
+  // `descriptionZh` 「最新旗舰模型，Agent与多模专长」 / `descriptionEn` "Latest
+  // Flagship Model: Agentic and Multimodal Expertise".
+  //
+  // TWO ids, ONE model: `hy4free` is the free-trial tier (`creditMultiplier: 0`)
+  // and `hy4std` the paid one (`0.29`); both must be listed because `imageDefaultFor`
+  // matches the exact id the roster carries, and a refresh that pre-checks only
+  // one of them would leave the other refusing images for no visible reason.
+  //
+  // WHY THE OLD `hy4-preview` KEY IS REMOVED RATHER THAN KEPT: it is not in the
+  // roster any more, so keeping it would preserve a `text` verdict for an id
+  // nobody can select while implying the family is still text-only. The
+  // measurement above is what replaced it.
+  'hy4free': 'multimodal',
+  'hy4std': 'multimodal',
   // ── Upstream-catalog self-description (a WEAKER evidence class, see below) ──
   // These two are the only entries whose evidence is the upstream catalog's own
   // `descriptionZh` rather than vendor documentation. Both say it verbatim on
@@ -110,7 +138,19 @@ export function isRouterModelId(modelId: string): boolean {
  */
 export function nativeModalityOf(modelId: string): WorkBuddyNativeModality {
   if (isRouterModelId(modelId)) return 'router'
-  return NATIVE_MODALITY_BY_MODEL_ID[modelId] ?? 'unknown'
+  const exact = NATIVE_MODALITY_BY_MODEL_ID[modelId]
+  if (exact !== undefined) return exact
+  // HY4 FAMILY RULE (user request 2026-12-09): the whole Hy4 family reads
+  // images — the GA release introduced vision, and the user (who measured the
+  // roster) confirmed every Hy4 variant, flash included, is image-capable.
+  // The standard "exact id only, no family guess" rule is deliberately relaxed
+  // for this ONE family so a newly-listed Hy4 variant (e.g. a flash tier) is
+  // pre-checked instead of silently arriving as `unknown` with an unticked
+  // image box — the exact shape of issue #255/#377. This does NOT leak to Hy3:
+  // `hy3*` stays text/unknown, and `glm-5.3` vs `glm-5.3-flash` keep their
+  // distinct verdicts. `imageDefaultFor` still honours a platform `false`.
+  if (modelId.startsWith('hy4')) return 'multimodal'
+  return 'unknown'
 }
 
 /**
@@ -128,5 +168,9 @@ export function nativeModalityOf(modelId: string): WorkBuddyNativeModality {
  */
 export function imageDefaultFor(info: { id: string; supportsImages?: boolean }): boolean {
   if (info.supportsImages === false) return false
-  return NATIVE_MODALITY_BY_MODEL_ID[info.id] === 'multimodal'
+  // Go through nativeModalityOf, NOT the raw table: that is where the scoped
+  // Hy4-family rule lives (every hy4* reads images, 2026-12-09). Reading the
+  // table directly would pre-check only the two pinned GA ids and leave every
+  // newer Hy4 flash variant unticked — exactly the gap this closes.
+  return nativeModalityOf(info.id) === 'multimodal'
 }

@@ -183,6 +183,33 @@ const CANONICAL_TAG_NAMES: ReadonlyMap<string, string> = new Map([
  */
 const MARKER_ONLY_TAG_NAMES: ReadonlySet<string> = new Set(['tool-calls', 'toolcalls', 'calls'])
 
+/**
+ * The protocol's OWN vocabulary — names the model never writes in prose.
+ *
+ * This is the trigger for bare-markup recovery (issue #298) and the reason it
+ * is safe. A response whose `delta.content` carries tool calls with the marker
+ * stripped still keeps the protocol's skeleton: the `tool_call` wrapper, the
+ * `arg_key`/`arg_value` pair, a `parameter` element. Those words exist only
+ * because the model was speaking the wire protocol.
+ *
+ * A TOOL NAME ALONE IS NOT ENOUGH, and that distinction is the whole design.
+ * The two shapes below are ordinary prose about a tool, and both were
+ * reproduced against the first version of this feature:
+ *
+ *     You can write <bash>ls -la</bash> to list files.
+ *     Set <command> now and later.
+ *
+ * The first names a declared tool and brackets a plausible argument; the second
+ * names a declared parameter. Recovering either would delete a sentence the
+ * user wrote about the tool and replace it with a tool call they never asked
+ * for — strictly worse than showing markup. Neither carries one of these words,
+ * so neither is ever a candidate.
+ */
+const PROTOCOL_VOCABULARY: readonly string[] = [
+  'tool_call', 'tool_calls', 'tool-call', 'tool-calls', 'toolcalls',
+  'invoke', 'parameter', 'arg_key', 'arg_value', 'arguments',
+]
+
 /** Fence markers at the start of a line. */
 const FENCE_MARKERS: readonly string[] = ['```', '~~~']
 
@@ -305,6 +332,27 @@ export interface RecoveryGate {
    * Off unless the caller turns it on, so the default stays fail-closed.
    */
   repairNearMissName?: boolean
+  /**
+   * Opt in to recovering a block written with NO marker at all (issue #298).
+   *
+   * Captured in the wild: `delta.content` carried the whole call with not one
+   * `｜｜DSML｜｜` in it, so `scanTag` classified every tag as prose, `stripMarkup`
+   * deleted nothing, and `hasProse` answered true because a Chinese sentence
+   * preceded the block — the user was handed the raw protocol as the answer.
+   *
+   *     <ask_user_question>
+   *     <questions</arg_key><arg_value>[{"header":"…"}]</arg_value></tool_call>
+   *
+   * THE TRIGGER IS THE PROTOCOL'S OWN VOCABULARY, never a tool or parameter
+   * name. See {@link PROTOCOL_VOCABULARY} for the two prose shapes that a
+   * name-based rule deletes and this one cannot: a user explaining
+   * `<bash>ls -la</bash>` produces a recoverable call under that rule, which is
+   * a worse defect than the markup it fixes.
+   *
+   * OFF BY DEFAULT and byte-identical when off: `scanTag` still requires the
+   * marker, so nothing about the existing path changes.
+   */
+  bareMarkup?: boolean
   /**
    * Called once per withheld block, when the stream declined to recover AND
    * declined to show what it found.
@@ -989,6 +1037,476 @@ function inferNameFromSchema(
   return fit
 }
 
+// ---------------------------------------------------------------------------
+// Bare markup (issue #298)
+// ---------------------------------------------------------------------------
+
+/**
+ * Is `name` one of the protocol's own words, in any spelling the model uses?
+ *
+ * Compared after lowercasing and with `-` folded to `_`, because the model
+ * mixes `tool_call` / `tool-call` / `toolcall` freely.
+ */
+function isProtocolWord(name: string): boolean {
+  const folded = name.toLowerCase().replace(/-/gu, '_')
+  return PROTOCOL_VOCABULARY.some(word => word.replace(/-/gu, '_') === folded)
+}
+
+/**
+ * A bare (unmarked) OPENING tag at `index`, or nothing.
+ *
+ * STRICTER THAN {@link scanTag} IN TWO WAYS, both load-bearing:
+ *
+ *   - the `<` must be followed IMMEDIATELY by `/`, a letter, or `_`. `scanTag`
+ *     tolerates whitespace after `<` because the marker form needs it
+ *     (`<｜DSML｜ invoke>` writes the tool name where `name="…"` belongs);
+ *     tolerating it here would read `a < b and tool_call` as a tag.
+ *   - the name must be a declared tool, a declared parameter, or protocol
+ *     vocabulary — the caller decides, but a name outside all three is ordinary
+ *     text and must never enter the recovery path.
+ *
+ * Closing tags are returned too: the truncated-key rule below needs `</arg_value>`
+ * while its opener never arrived with a `>`.
+ */
+function scanBareTag(text: string, index: number): MarkupTag | undefined {
+  if (text.charAt(index) !== '<') return undefined
+  let position = index + 1
+  let closing = false
+  if (text.charAt(position) === '/') {
+    closing = true
+    position += 1
+  }
+  // The no-whitespace rule: `< tool_call>` is prose about the word.
+  if (position >= text.length || !/[\p{L}_]/u.test(text.charAt(position))) return undefined
+
+  const start = position
+  while (position < text.length && isNameCharacter(text, position)) position += 1
+  const name = text.slice(start, position).toLowerCase()
+  if (name === '') return undefined
+
+  const attributesStart = position
+  let selfClosing = false
+  let cursor = position
+  while (cursor < text.length) {
+    const character = text.charAt(cursor)
+    if (character === '>') {
+      return { start: index, end: cursor, name, closing, selfClosing, marked: false, attributes: text.slice(attributesStart, cursor).trim() }
+    }
+    if (character === '/' && text.charAt(cursor + 1) === '>') {
+      return { start: index, end: cursor + 1, name, closing, selfClosing: true, marked: false, attributes: text.slice(attributesStart, cursor).trim() }
+    }
+    // A `<` before the `>` means this was never a tag: `a < b and c > d`.
+    if (character === '<') return undefined
+    cursor += 1
+  }
+  return undefined
+}
+
+/**
+ * Is this bare name something the request itself put on offer?
+ *
+ * Three sources, all the caller's own data: a declared TOOL name (the wrapper
+ * may be named after the tool), a declared PARAMETER name (argument tags), and
+ * protocol vocabulary. Absent schemas refuse rather than permit.
+ */
+function isBareCandidate(name: string, gate: RecoveryGate): boolean {
+  if (isProtocolWord(name)) return true
+  if (gate.declaredNames.has(name)) return true
+  for (const accepted of gate.acceptedParameters?.values() ?? []) {
+    if (accepted.has(name)) return true
+  }
+  return false
+}
+
+/**
+ * Does `text` carry protocol vocabulary in a BARE form?
+ *
+ * The gate for the whole feature. A response that merely mentions a tool name
+ * in angle brackets — `<bash>ls</bash>`, `<command>` — carries none of these
+ * words and is never considered. The vocabulary check is what separates "the
+ * model spoke the protocol without the marker" from "the user wrote about a
+ * tool", and it is deliberately about the protocol's own skeleton rather than
+ * about anything the request declared.
+ */
+function hasBareProtocolWord(text: string): boolean {
+  // QUOTED PROTOCOL VOCABULARY IS NOT EVIDENCE (review, safety). Every other
+  // scanner in this file skips fences, code spans and quoted spans; this one did
+  // not, and that asymmetry was exploitable:
+  //
+  //     You can write <ask_user_question><questions>hi</questions></ask_user_question> to ask.
+  //     (The format uses `<arg_key>`.)
+  //
+  // `<arg_key>` inside backticks made this return true, the tool-named wrapper in
+  // the FIRST sentence became the block start, and `stripBareBlock` cut the rest
+  // of the paragraph — the output was `"You can write "`. A model explaining the
+  // protocol is an ordinary thing to do, and deleting what it wrote is the one
+  // outcome the module refuses on principle: visible debris beats lost content.
+  //
+  // Sharing `ignoredSpans` with the other scanners is what makes the trigger and
+  // the block locator agree about which bytes count.
+  const spans = ignoredSpans(text)
+  const cursor = { at: 0 }
+  for (let index = 0; index < text.length; index++) {
+    index = skipIgnored(spans, index, cursor)
+    if (index >= text.length) break
+    if (text.charAt(index) !== '<') continue
+    const tag = scanBareTag(text, index)
+    if (tag !== undefined && isProtocolWord(tag.name)) return true
+  }
+  return false
+}
+
+/**
+ * One bare block → a call, or nothing when any gate refuses it.
+ *
+ * THE WRAPPER NAMES THE TOOL when it is not protocol vocabulary: the captured
+ * shape is `<ask_user_question>` — the tool name written where `<invoke
+ * name="…">` belongs. Parameter evidence is `<arg_key>k</arg_key><arg_value>v</arg_value>`
+ * pairs, which are the protocol's own spelling and are read here rather than
+ * by {@link parseParameters} (that one expects `<parameter name="k">`).
+ *
+ * Gate 2 still runs on whatever name this resolves to, and gate 4 still
+ * refuses a declared tool whose required parameter is missing — this function
+ * INSPECTS a name, it never invents one.
+ */
+function parseBareBlock(block: string, gate: RecoveryGate): RecoveredToolCall | undefined {
+  const spans = ignoredSpans(block)
+  const first = findBareOpener(block, spans)
+  if (first === undefined) return undefined
+
+  // The name: protocol wrapper means "read the attributes / infer", a tool or
+  // parameter name IS the tool.
+  let name: string | undefined
+  const attributes = parseAttributes(first.attributes)
+  const declared = attributes['name']
+  if (first.name === 'tool_call' || first.name === 'tool_calls' || first.name === 'tool-call'
+    || first.name === 'tool-calls' || first.name === 'toolcalls' || first.name === 'invoke') {
+    if (declared !== undefined && declared !== '') name = declared
+  } else if (!isProtocolWord(first.name)) {
+    name = first.name
+  }
+  if (name === undefined) return undefined
+  // Gate 2: only a name this request offered.
+  if (!gate.declaredNames.has(name)) return undefined
+  const pinned = gate.pinnedToolName
+  if (pinned !== undefined && pinned !== 'auto' && pinned !== 'required' && pinned !== 'none' && pinned !== name) {
+    return undefined
+  }
+
+  // GATE 1, ENFORCED HERE (review): a bare block must be PROVEN COMPLETE before
+  // its call is committed. Without this the truncated shape
+  //
+  //     <ask_user_question>\n<arg_key>questions</arg_key><arg_value>x</arg_value>
+  //
+  // — no closer anywhere, the stream simply ran out — produced a real call whose
+  // arguments were a half-written JSON string. That is the accident gate 1 exists
+  // for: executing a call the model never finished writing. Docs §14.4 and the
+  // commit message both claimed "a cut-off block is shown as text", which was
+  // only true for blocks that failed to PARSE, not for ones that parsed from a
+  // partial stream.
+  //
+  // The closer may be the wrapper's own (`</ask_user_question>`), the protocol's
+  // (`</tool_call>` / `</invoke>`, alternated freely by real responses), or — for
+  // the truncated-key shape — nothing else is needed once a complete
+  // `arg_value` pair closed. Accepting all three keeps the captured shapes
+  // recoverable while refusing a stream that stopped mid-block.
+  // ONE closer, computed once and reused as the parameter scope's upper bound.
+  //
+  // REVIEW: `parseBareParameters` used to scan to the END of the pending text,
+  // not to the end of the block. Two bare blocks in one response were therefore
+  // MERGED into a single call (`{"a":"1","b":"2"}`, the second call lost), and
+  // prose after a block was absorbed as a parameter of it (`…</tool_call>` then
+  // `To run it, use <b>2</b>.` became `{"a":"1","b":"2"}`). A wrong argument list
+  // is the worst failure mode here: it deletes nothing visible, it EXECUTES the
+  // wrong thing — for `bash`, a command the model never asked for.
+  const closer = bareBlockClose(block, spans, first)
+  if (closer === undefined) return undefined
+
+  const parameters = parseBareParameters(block.slice(0, closer), spans, name, gate)
+  if (parameters === undefined) return undefined
+
+  const required = gate.requiredParameters?.get(name)
+  if (required !== undefined && required.some(parameter => parameters[parameter] === undefined)) return undefined
+
+  return {
+    id: `call_${randomUUID().replace(/-/g, '').slice(0, 24)}`,
+    name,
+    arguments: JSON.stringify(parameters),
+  }
+}
+
+/**
+ * Index just past the tag that CLOSES the block opened by `opener`, or
+ * `undefined` when no closer exists.
+ *
+ * The closer's name is NOT required to match the wrapper: real responses write
+ * `<ask_user_question>` and close it with `</tool_call>`, which is the captured
+ * shape itself. Any protocol wrapper name is accepted, and the EARLIEST match
+ * wins so a following block is never swallowed.
+ */
+function bareBlockClose(
+  text: string,
+  spans: readonly IgnoredSpan[],
+  opener: MarkupTag,
+): number | undefined {
+  const names = [opener.name, 'tool_call', 'tool_calls', 'tool-call', 'tool-calls', 'toolcalls', 'invoke']
+  let best: number | undefined
+  for (const name of names) {
+    const close = findBareClose(text, spans, name, opener.end)
+    if (close === undefined) continue
+    // `MarkupTag.end` is the index OF the `>`, so the cursor past it is +1.
+    const after = close.end + 1
+    if (best === undefined || after < best) best = after
+  }
+  return best
+}
+
+/** The first bare opening tag that is a candidate for this request. */
+function findBareOpener(text: string, spans: readonly IgnoredSpan[]): MarkupTag | undefined {
+  const cursor = { at: 0 }
+  let index = 0
+  while (index < text.length) {
+    const skipped = skipIgnored(spans, index, cursor)
+    if (skipped !== index) { index = skipped; continue }
+    if (text.charAt(index) === '<') {
+      const tag = scanBareTag(text, index)
+      if (tag !== undefined && !tag.closing) return tag
+    }
+    index += 1
+  }
+  return undefined
+}
+
+/**
+ * Read `<arg_key>k</arg_key><arg_value>v</arg_value>` pairs, or `<k>v</k>`.
+ *
+ * THE TRUNCATED-KEY RULE (the fifth layer of #298): the captured shape ends
+ * `<questions</arg_key><arg_value>[…]</arg_value></tool_call>` — the opener of
+ * the LAST key never got its `>`, so no scanner can see the name. That key is
+ * accepted ONLY when the tool's schema has exactly one required parameter still
+ * missing and this pair is the last thing before the wrapper closes. With no
+ * required list, or with more than one gap, the pair is refused and the block
+ * keeps its verbatim fate: a guess here writes an argument the model never
+ * named, which is worse than showing markup.
+ */
+function parseBareParameters(
+  block: string,
+  spans: readonly IgnoredSpan[],
+  toolDisplay: string,
+  gate: RecoveryGate,
+): Record<string, ParameterValue> | undefined {
+  const parameters: Record<string, ParameterValue> = {}
+  const accepted = gate.acceptedParameters?.get(toolDisplay)
+  const required = gate.requiredParameters?.get(toolDisplay) ?? []
+  let truncatedKey: string | undefined
+  let index = 0
+
+  while (index < block.length) {
+    const skipped = skipIgnored(spans, index, { at: 0 })
+    if (skipped !== index) { index = skipped; continue }
+    if (block.charAt(index) !== '<') { index += 1; continue }
+    const tag = scanBareTag(block, index)
+    if (tag === undefined) { index += 1; continue }
+    if (tag.name === 'arg_key' && !tag.closing) {
+      const close = findBareClose(block, spans, 'arg_key', tag.end + 1)
+      if (close === undefined) {
+        // The opener itself may be truncated (`<questions` with no `>`), which
+        // scanBareTag rejects — handled by the regex probe below.
+        index += 1
+        continue
+      }
+      const key = block.slice(tag.end + 1, close.start).trim()
+      // The value tag that must follow immediately.
+      const valueTag = scanBareTag(block, skipWhitespace(block, close.end + 1))
+      if (valueTag !== undefined && valueTag.name === 'arg_value' && !valueTag.closing) {
+        const valueClose = findBareClose(block, spans, 'arg_value', valueTag.end + 1)
+        if (valueClose !== undefined && key !== '') {
+          parameters[key] = block.slice(valueTag.end + 1, valueClose.start).trim()
+          index = valueClose.end + 1
+          continue
+        }
+      }
+      index = close.end + 1
+      continue
+    }
+    if (tag.closing) { index = tag.end + 1; continue }
+    // `<k>v</k>` form: only for names this request accepts for this tool.
+    if (isProtocolWord(tag.name) || accepted === undefined || !accepted.has(tag.name)) {
+      index = tag.end + 1
+      continue
+    }
+    const close = findBareClose(block, spans, tag.name, tag.end + 1)
+    if (close === undefined) { index = tag.end + 1; continue }
+    parameters[tag.name] = block.slice(tag.end + 1, close.start).trim()
+    index = close.end + 1
+  }
+
+  // Truncated key: `<name` with no `>` immediately before an arg_value pair.
+  const truncated = /<([\p{L}\p{N}_-]+)(?=\s*<\/arg_key>)/u.exec(block)
+  if (truncated?.[1] !== undefined) {
+    const key = truncated[1].toLowerCase()
+    // Only a name the schema accepts, and only when it is the sole gap.
+    const known = accepted?.has(key) === true
+    const gaps = required.filter(parameter => parameters[parameter] === undefined)
+    if (known && gaps.length === 1 && gaps[0] === key) {
+      const valueTag = afterTruncatedKeyValue(block, truncated.index + truncated[0].length)
+      if (valueTag !== undefined) {
+        parameters[key] = valueTag
+        truncatedKey = key
+      }
+    }
+  }
+  void truncatedKey
+
+  if (Object.keys(parameters).length === 0) return undefined
+  return parameters
+}
+
+/** Skip whitespace forward, returning the next non-space index. */
+function skipWhitespace(text: string, from: number): number {
+  let index = from
+  while (index < text.length && /\s/u.test(text.charAt(index))) index += 1
+  return index
+}
+
+/** The bare close tag for `name` at or after `from`. */
+function findBareClose(text: string, spans: readonly IgnoredSpan[], name: string, from: number): MarkupTag | undefined {
+  const cursor = { at: 0 }
+  let index = from
+  while (index < text.length) {
+    const skipped = skipIgnored(spans, index, cursor)
+    if (skipped !== index) { index = skipped; continue }
+    if (text.charAt(index) === '<') {
+      const tag = scanBareTag(text, index)
+      if (tag !== undefined && tag.closing && tag.name === name) return tag
+    }
+    index += 1
+  }
+  return undefined
+}
+
+/**
+ * The `arg_value` payload that follows a truncated `</arg_key>`.
+ *
+ * Split out because the truncated opener has no tag to scan: the text runs
+ * `<questions</arg_key><arg_value>…</arg_value>`, so the value is found by
+ * looking for the NEXT `<arg_value>` element after that point.
+ */
+function afterTruncatedKeyValue(text: string, from: number): string | undefined {
+  const open = text.indexOf('<arg_value>', from)
+  if (open === -1) return undefined
+  const close = text.indexOf('</arg_value>', open)
+  if (close === -1) return undefined
+  return text.slice(open + '<arg_value>'.length, close).trim()
+}
+
+/**
+ * `text` with the first bare block REMOVED and everything around it kept.
+ *
+ * The block's own bytes carry no information for the reader — the call has been
+ * delivered through the structured channel — so they go. What must NOT go is the
+ * prose that follows the block.
+ *
+ * The first version cut at the block's START and dropped the remainder, on the
+ * argument that the captured shape has no reliable end (`<ask_user_question>`
+ * closed by `</tool_call>`). Review measured what that costs: a reply of
+ *
+ *     <ask_user_question>…</tool_call>\n结尾：以上是选项。
+ *
+ * lost 「结尾：以上是选项。」 — the model's own closing sentence, silently. Not
+ * deleting the reader's content is the stronger rule here, so once gate 1
+ * (a proven closer) holds, the END is known and only the span goes.
+ */
+function stripBareBlock(text: string, gate: RecoveryGate): string {
+  const start = findBareBlockStart(text, gate)
+  if (start === -1) return text
+  const end = bareBlockEnd(text, start, gate)
+  // No provable end: fall back to the old rule rather than guess a boundary and
+  // splice unrelated prose into the answer.
+  return end === -1 ? text.slice(0, start) : text.slice(0, start) + text.slice(end)
+}
+
+/**
+ * Where the bare block starting at `start` ends (exclusive), or `-1`.
+ *
+ * A closer is accepted under the block's own name or any protocol wrapper name,
+ * because real responses alternate the two — `<ask_user_question>` closed by
+ * `</tool_call>` is the CAPTURED shape, not an anomaly.
+ */
+function bareBlockEnd(text: string, start: number, gate: RecoveryGate): number {
+  const spans = ignoredSpans(text)
+  const opener = findBareOpener(text.slice(start), ignoredSpans(text.slice(start)))
+  if (opener === undefined) return -1
+  const from = start + opener.end
+  const names = [opener.name, 'tool_call', 'tool_calls', 'tool-call', 'tool-calls', 'toolcalls', 'invoke']
+  let best = -1
+  for (const name of names) {
+    const close = findBareClose(text, spans, name, from)
+    if (close === undefined) continue
+    // `MarkupTag.end` is the index OF the `>`, so the cursor past the tag is +1.
+    const after = close.end + 1
+    if (best === -1 || after < best) best = after
+  }
+  return best
+}
+
+/**
+ * Where the first bare CANDIDATE tag sits in `text`, or `-1`.
+ *
+ * Used only to decide how much to HOLD while a bare block may still be
+ * arriving. Narrow on purpose: a candidate is a name this request put on offer
+ * (declared tool, accepted parameter) or protocol vocabulary — the same three
+ * sources {@link isBareCandidate} consults. A response that never names one
+ * hands `-1` and is emitted immediately, so ordinary prose is not delayed.
+ */
+function firstBareCandidateAt(text: string, gate: RecoveryGate): number {
+  const spans = ignoredSpans(text)
+  const cursor = { at: 0 }
+  let index = 0
+  while (index < text.length) {
+    const skipped = skipIgnored(spans, index, cursor)
+    if (skipped !== index) { index = skipped; continue }
+    if (text.charAt(index) === '<') {
+      const tag = scanBareTag(text, index)
+      if (tag !== undefined && !tag.closing && isBareCandidate(tag.name, gate)) return index
+    }
+    index += 1
+  }
+  return -1
+}
+
+/**
+ * Where a BARE protocol block starts in `text`, or `-1`.
+ *
+ * Only protocol vocabulary opens a bare block — that is what keeps the call
+ * path and the hold path in agreement about what they are looking at. A tool
+ * name in angle brackets is deliberately NOT a start: `<bash>ls</bash>` is a
+ * sentence, and holding it would starve the rest of the response for a block
+ * that will never parse.
+ */
+function findBareBlockStart(text: string, gate: RecoveryGate): number {
+  // Two conditions, both required, and their ORDER is what makes this safe:
+  //   1. the response carries protocol vocabulary SOMEWHERE — that is the whole
+  //      discriminator against `<bash>ls -la</bash>` in a sentence;
+  //   2. the block starts at the first bare CANDIDATE tag, which for the
+  //      captured shape is the tool-named wrapper `<ask_user_question>` — the
+  //      protocol word (`arg_key`) appears INSIDE it, never before.
+  if (!hasBareProtocolWord(text)) return -1
+  const spans = ignoredSpans(text)
+  const cursor = { at: 0 }
+  let index = 0
+  while (index < text.length) {
+    const skipped = skipIgnored(spans, index, cursor)
+    if (skipped !== index) { index = skipped; continue }
+    if (text.charAt(index) === '<') {
+      const tag = scanBareTag(text, index)
+      if (tag !== undefined && !tag.closing && isBareCandidate(tag.name, gate)) return index
+    }
+    index += 1
+  }
+  return -1
+}
+
 /**
  * Every call declared by `text`, or an empty list when nothing passes the gates.
  *
@@ -1015,6 +1533,14 @@ export function parseToolCalls(text: string, gate: RecoveryGate): RecoveredToolC
     if (found === undefined || found.close === undefined) break
     calls.push(...parseBlock(remaining.slice(found.open.start, found.close.end + 1), gate, seen).calls)
     remaining = remaining.slice(found.close.end + 1)
+  }
+
+  // ISSUE #298: a block written with no marker at all. Gated on the request
+  // opting in AND on the protocol's own vocabulary appearing here — a sentence
+  // that merely mentions a tool name never reaches the parser.
+  if (gate.bareMarkup === true && hasBareProtocolWord(text)) {
+    const call = parseBareBlock(text, gate)
+    if (call !== undefined) calls.push(call)
   }
 
   if (seen.reason !== undefined) gate.onWithheld?.(seen.reason)
@@ -1248,17 +1774,73 @@ export function hasProse(text: string): boolean {
  * captured — is not held: it is prose as far as this layer is concerned, and
  * holding it would delay every ordinary answer that mentions the markup.
  */
-function holdFrom(text: string, spans: readonly IgnoredSpan[]): number {
+function holdFrom(text: string, spans: readonly IgnoredSpan[], gate?: RecoveryGate): number {
   let hold = text.length
 
   const lastLt = text.lastIndexOf('<')
   if (lastLt !== -1 && looksLikeTagStart(text.slice(lastLt))) hold = Math.min(hold, lastLt)
+  // ISSUE #328, the byte-by-byte case for the THINKING CHANNEL. `<th`, `<thi`,
+  // `<thin`, `<think` and `<think:` are all prefixes of `<think…>`, and if any
+  // of them is emitted as prose the channel can no longer be removed whole —
+  // the user would read their model's scratch pad. This is the ONLY owner of
+  // that decision; {@link DsmlStreamBuffer.scrubThinkChannel} deliberately does
+  // not hold a tail of its own.
+  if (lastLt !== -1) {
+    const tail = text.slice(lastLt)
+    // An UNFINISHED think boundary must not be emitted — neither the opener nor
+    // the CLOSER. Holding only the opener left `</think…` to be released
+    // character by character, so `scrubThinkChannel` never saw a complete close
+    // tag and the whole channel (plus everything after it) was swallowed.
+    //
+    // Shapes covered, all with no `>` yet: `<think`, `<think:ha`, `</think`,
+    // `</think:ha`, plus the bare prefixes `<th`, `<thi`, `<thin`.
+    const unfinishedThink = !tail.includes('>')
+      && (possibleThinkPrefixLength(tail) === tail.length || /^<think[\s:]/u.test(tail))
+    if (unfinishedThink) hold = Math.min(hold, lastLt)
+  }
+  // ISSUE #298, the byte-by-byte case. A bare wrapper (`<ask_user_question>`)
+  // arrives before the `arg_key` that proves it was protocol, so the marked
+  // rule above cannot see it. Holding an UNTERMINATED `<` whose partial name
+  // is a prefix of a candidate keeps the block recoverable when the rest
+  // arrives, and costs nothing for prose: `a < b` and `<50%` both fail the
+  // prefix test, and a COMPLETE `<bash>` tag is a finished tag, not a fragment
+  // — it is emitted immediately, which is what keeps `You can write
+  // <bash>ls -la</bash>` intact.
+  if (gate?.bareMarkup === true && lastLt !== -1) {
+    const tail = text.slice(lastLt)
+    if (!tail.includes('>') && couldStartBareCandidate(tail, gate)) hold = Math.min(hold, lastLt)
+  }
 
   for (const span of spans) {
     if (span.open) hold = Math.min(hold, span.start)
   }
 
   return hold
+}
+
+/**
+ * Could this unterminated `<…` fragment still become a bare candidate tag?
+ *
+ * Requires the `<` to be followed immediately by a name character (the bare
+ * rule — no whitespace), and the partial name to be a prefix of, or extend, a
+ * name this request put on offer. `<ask` and `<ask_user_question` hold;
+ * `< b` and `<50` do not.
+ */
+function couldStartBareCandidate(tail: string, gate: RecoveryGate): boolean {
+  if (!tail.startsWith('<')) return false
+  let body = tail.slice(1)
+  if (body === '') return true
+  if (body.startsWith('/')) return false
+  if (!/[\p{L}_]/u.test(body.charAt(0))) return false
+  const match = /^[\p{L}\p{N}_-]*/u.exec(body)
+  const partial = (match?.[0] ?? '').toLowerCase()
+  if (partial === '') return true
+  const candidates = [...PROTOCOL_VOCABULARY, ...gate.declaredNames]
+  for (const accepted of gate.acceptedParameters?.values() ?? []) candidates.push(...accepted)
+  return candidates.some(candidate => {
+    const name = candidate.toLowerCase()
+    return name.startsWith(partial) || partial.startsWith(name)
+  })
 }
 
 /**
@@ -1341,8 +1923,83 @@ function normalizeFullwidth(text: string): string {
  * `<tool_calls><invoke>` as an EXAMPLE would otherwise starve the rest of the
  * response until the stream ended, and then lose it.
  */
+/**
+ * How many trailing characters could still grow into a `<think…>` opener.
+ *
+ * `0` when the tail cannot be a partial tag. This is what makes the scrub work
+ * on a real byte stream: without it, `<th` is forwarded as prose one chunk
+ * before the tag that would have removed the whole channel is complete.
+ *
+ * Only a suffix of `<think…>` counts, and the comparison stops at the first
+ * mismatch, so ordinary text ending in `<` or `<t` is held for exactly one
+ * chunk and then released.
+ */
+/**
+ * How many trailing characters could still grow into a `</think…>` closer.
+ *
+ * The mirror of {@link possibleThinkPrefixLength} for the closing side, and
+ * required for the same reason: without it, a byte-by-byte stream discards the
+ * first characters of the closer and the channel never terminates.
+ */
+function possibleThinkClosePrefixLength(text: string): number {
+  const TAG = '</think'
+  for (let length = Math.min(TAG.length, text.length); length > 0; length--) {
+    if (text.endsWith(TAG.slice(0, length))) return length
+  }
+  return 0
+}
+
+function possibleThinkPrefixLength(text: string): number {
+  const TAG = '<think'
+  // INCLUDING the full tag: `<think` with no `>` yet is still unfinished, and
+  // emitting it is exactly what let the channel leak one chunk before the `:`
+  // that would have made the opener recognisable.
+  for (let length = Math.min(TAG.length, text.length); length > 0; length--) {
+    if (text.endsWith(TAG.slice(0, length))) return length
+  }
+  return 0
+}
+
 export class DsmlStreamBuffer {
   private pending = ''
+  /**
+   * Whether the cursor is inside a `<think…>` reasoning channel (issue #328).
+   *
+   * WHY THIS EXISTS AT ALL. Some upstream models inline their chain of thought
+   * directly into `delta.content`, wrapped in a tag that carries a PER-RESPONSE
+   * hash suffix:
+   *
+   *     <think:6124c78e>
+   *     // plan: poll job
+   *     <arg_key:6124c78e>desc</arg_key:6124c78e><arg_value:6124c78e>…</arg_value:6124c78e>
+   *     </think:6124c78e>
+   *
+   * A user reported seeing exactly that as the answer — the scratch `// plan:`
+   * code and a FORGED tool-call draft, rendered as prose. Two things made it
+   * leak rather than merely look odd:
+   *
+   *   - nothing in this module knew what a thinking channel was, so the inner
+   *     `<arg_key:HASH>` / `<arg_value:HASH>` pairs were read as ordinary text;
+   *   - worse, `scanTag` parses `<think:6124c78e>` as name `think` plus
+   *     attributes (the hash is not in `readName`'s character class), so the
+   *     opener looked like a MARKED block opener, `openerSeen` became true, and
+   *     the debris sweep then took its "a block DID open, keep its text
+   *     verbatim" branch — actively PROTECTING the leak.
+   *
+   * So the channel is removed here, BEFORE any gate sees it. That keeps
+   * `openerSeen` honest and takes the inner debris with it.
+   *
+   * NO `withheld` NOTICE. This is not markup the reader was meant to see
+   * (unlike an `unnamed-invoke`, which is a defect being surfaced): it is the
+   * model's private scratch pad, and announcing "something was hidden" on every
+   * turn that thinks would be noise. Treated like fenced code — content that is
+   * simply not the answer.
+   *
+   * State is carried ACROSS chunks on purpose: a channel spans many deltas, and
+   * while inside an unclosed one nothing is emitted, so a stream cut mid-thought
+   * can never leak half of it.
+   */
+  private thinkOpen = false
   private readonly gate: RecoveryGate
   /** The first withholding reason observed in this stream, reported once. */
   private withHeld: Partial<Withheld> = {}
@@ -1412,6 +2069,14 @@ export class DsmlStreamBuffer {
   /** Feed one `delta.content` chunk; returns text and any call it completed. */
   add(chunk: string): BufferOutcome {
     this.pending += chunk
+    const think = this.scrubThinkChannel()
+    if (think.inside) {
+      // Inside a reasoning channel: the channel itself emits nothing, and
+      // `pending` keeps its bytes so the closer can complete on a later chunk.
+      // Any prose that preceded the opener DOES go out — dropping it would
+      // answer the user with silence about something they did say.
+      return { text: think.emitted, prose: hasProse(think.emitted), withheld: false }
+    }
     const parts: string[] = []
     const calls: RecoveredToolCall[] = []
 
@@ -1480,9 +2145,50 @@ export class DsmlStreamBuffer {
       this.pending = this.pending.slice(found.close.end + 1)
     }
 
+    // ISSUE #298: a block written with no marker. Only when the request opted
+    // in AND the protocol's own vocabulary is present — a sentence about a tool
+    // never gets here. The block is held to the end of the pending text and
+    // resolved at flush: an unmarked block has no depth-paired closer we can
+    // trust (the captured shape closes `<ask_user_question>` with
+    // `</tool_call>`), so committing any part of it early would print its own
+    // bytes back to the user.
+    if (this.gate.bareMarkup === true && !this.nativeCalls) {
+      const start = findBareBlockStart(this.pending, this.gate)
+      if (start !== -1) {
+        this.bareSeen = true
+        const head = this.stripDebris(this.pending.slice(0, start))
+        if (head !== '') parts.push(head)
+        this.pending = this.pending.slice(start)
+        return finish(parts, calls, this.takeWithheld())
+      }
+      // NOT YET DECIDABLE: hold ONLY once the protocol's own vocabulary is
+      // present. Holding on a candidate NAME alone (a declared tool or
+      // parameter in angle brackets) swallowed ordinary sentences —
+      // `You can write <bash>ls -la</bash> to list files.` came back as
+      // `You can write ` — which is the exact defect this feature exists to
+      // avoid, in mirror image.
+      //
+      // A bare-wrapped block is therefore allowed to be emitted while it is
+      // still only a wrapper: nothing yet says it is protocol rather than a
+      // sentence. What must NOT be lost is the block itself once the protocol
+      // word appears, so the outstanding wrapper is re-found from the head of
+      // the pending text (the tail hold below never commits an unterminated
+      // `<`). See `holdFrom`'s bare branch.
+      if (hasBareProtocolWord(this.pending)) {
+        const holdAt = firstBareCandidateAt(this.pending, this.gate)
+        if (holdAt !== -1) {
+          const head = this.stripDebris(this.pending.slice(0, holdAt))
+          if (head !== '') parts.push(head)
+          this.pending = this.pending.slice(holdAt)
+          this.bareSeen = true
+          return finish(parts, calls, this.takeWithheld())
+        }
+      }
+    }
+
     // Nothing committable left: emit everything except a tail that could still
     // turn into a tag, or that sits inside an unclosed code span.
-    const hold = holdFrom(this.pending, ignoredSpans(this.pending))
+    const hold = holdFrom(this.pending, ignoredSpans(this.pending), this.gate)
     if (hold > 0) {
       const tail = this.stripDebris(this.pending.slice(0, hold))
       if (tail !== '') parts.push(tail)
@@ -1492,10 +2198,45 @@ export class DsmlStreamBuffer {
     return finish(parts, calls, this.takeWithheld())
   }
 
+  /**
+   * Whether a bare (unmarked) protocol block was held in this response.
+   *
+   * Separate from {@link openerSeen} because that flag is about MARKED tags and
+   * gates the debris sweep; this one is only about the #298 shape.
+   */
+  private bareSeen = false
+
   /** End of stream: hand back everything still held — minus the debris. */
   flush(): BufferOutcome {
+    // End of stream inside a reasoning channel (issue #328): whatever is left is
+    // half a private thought — and the shape most likely to contain a
+    // half-written tool call. It is DROPPED, not shown, and the state is reset
+    // so a later attempt on the same buffer starts clean.
+    if (this.thinkOpen) {
+      this.pending = ''
+      this.thinkOpen = false
+      return { text: '', prose: false, withheld: false }
+    }
     let text = this.pending
     this.pending = ''
+
+    // ISSUE #298: a bare block that was held at `add` is resolved HERE, where
+    // the whole thing finally exists. Two outcomes, both fail-closed:
+    //   - it parses under gates 2/4 → the call is produced and its bytes are
+    //     swallowed, so the user never reads the protocol;
+    //   - it does not → the bytes are shown verbatim, because gate 4's promise
+    //     covers unmarked blocks too: markup the reader can see is better than
+    //     an answer silently deleted.
+    const bareCalls: RecoveredToolCall[] = []
+    if (this.bareSeen && this.gate.bareMarkup === true && !this.nativeCalls) {
+      const call = parseBareBlock(text, this.gate)
+      if (call !== undefined) {
+        // Only the PROSE before the block survives; the block itself goes.
+        const start = findBareBlockStart(text, this.gate)
+        text = start === -1 ? text : stripBareBlock(text, this.gate)
+        bareCalls.push(call)
+      }
+    }
 
     // Gate 2, last chance: a block whose close never arrived is still a block
     // attempt, and when its opener is the unnamed invocation it is the same
@@ -1525,6 +2266,7 @@ export class DsmlStreamBuffer {
     const state = this.takeWithheld()
     const outcome: BufferOutcome = { text, prose: hasProse(text), withheld: state.withheld }
     if (state.withheldReason !== undefined) outcome.withheldReason = state.withheldReason
+    if (bareCalls.length > 0) outcome.calls = bareCalls
     return outcome
   }
 
@@ -1562,6 +2304,67 @@ export class DsmlStreamBuffer {
    * Exactly one, because the notice it drives is emitted once per response. A
    * reason reported on two outcomes would print the same sentence twice.
    */
+  /**
+   * Remove a `<think…>` reasoning channel from `pending` (issue #328).
+   *
+   * Runs before every gate, so nothing downstream ever sees the channel: the
+   * inner `arg_key`/`arg_value` draft cannot be mistaken for a bare block, and
+   * the opener cannot set `openerSeen`.
+   *
+   * TAG SHAPE. The suffix after `think` is a PER-RESPONSE HASH (`:6124c78e`), so
+   * matching a literal tag would break on the next response. The rule is: the
+   * name `think`, then anything up to `>`, and the name must be followed by
+   * `>`, `:` or whitespace. That last part is what keeps ordinary prose like
+   * `<thinks>` or `<thinking about it>` untouched — only a real tag boundary
+   * counts.
+   *
+   * A TRUNCATED CHANNEL EMITS NOTHING. While `thinkOpen` is true and no closer
+   * has arrived, the buffer is emptied rather than flushed: half a private
+   * thought is still a private thought, and it is also the shape most likely to
+   * contain a half-written tool call.
+   */
+  private scrubThinkChannel(): { inside: boolean; emitted: string } {
+    const OPEN = /<think(?=[>\s:])[^>]*>/u
+    const CLOSE = /<\/think(?=[>\s:])[^>]*>/u
+    let text = this.pending
+    let kept = ''
+    for (;;) {
+      if (this.thinkOpen) {
+        const close = CLOSE.exec(text)
+        if (close === null) {
+          // Still inside the channel: KEEP the text so the closer can be found
+          // when it arrives, and tell `add` to emit nothing this round.
+          //
+          // Clearing it here was the first attempt and it swallowed the answer:
+          // on a byte-by-byte stream each chunk carried one character of
+          // `</think…>`, and discarding it meant the channel never terminated.
+          this.pending = text
+          // `kept` is the prose BEFORE the channel opened; it must still reach
+          // the reader even though the channel never closed.
+          return { inside: true, emitted: kept }
+        }
+        text = text.slice(close.index + close[0].length)
+        this.thinkOpen = false
+        continue
+      }
+      const open = OPEN.exec(text)
+      if (open === null) {
+        // The tail is NOT held here. Holding it here would fight `holdFrom`,
+        // which already withholds a tail that could still become a tag — two
+        // owners of the same bytes released them out of order and the tag
+        // arrived as prose. `holdFrom` is taught about `<think` instead (see
+        // {@link holdFrom}), so there is exactly one owner.
+        kept += text
+        break
+      }
+      kept += text.slice(0, open.index)
+      text = text.slice(open.index + open[0].length)
+      this.thinkOpen = true
+    }
+    this.pending = kept
+    return { inside: this.thinkOpen, emitted: '' }
+  }
+
   private takeWithheld(): { withheld: boolean; withheldReason?: 'unnamed-invoke' | 'stray-markup' } {
     const reason = this.withHeld.reason
     if (reason === undefined) return { withheld: false }

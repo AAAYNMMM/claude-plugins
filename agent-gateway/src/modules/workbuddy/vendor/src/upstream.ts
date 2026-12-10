@@ -27,13 +27,14 @@
  * @module dsh-connect-workbuddy/upstream
  */
 
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { WorkBuddyCredential } from './auth.ts'
 import { CN_GATEWAY_DEFAULT, resolveCnGateway } from './cn-gateway.ts'
 import type { CnGatewayResolution } from './cn-gateway.ts'
+import { CREDIT_SOON_MS, monthlyAtRiskOf } from './credit-timing.ts'
 import { deriveDeviceId } from './device-id.ts'
 import type { WorkBuddyDeviceProfile, WorkBuddyDeviceProfileLookup } from './device-profile.ts'
 import { ensureDeviceSalt } from './device-salt.ts'
@@ -41,6 +42,8 @@ import { createDeviceTokenReader } from './device-token.ts'
 import type { DeviceTokenReader } from './device-token.ts'
 import type { TuringTokenSource } from './turing-sdk.ts'
 import { isRouterModelId } from './native-modality.ts'
+import { PRIVATE_DATA_HEADER, privateDataValue } from './private-data.ts'
+import type { PrivateDataValue } from './private-data.ts'
 import { pruneTempDir, TEMP_MEDIA_KEEP } from './temp-files.ts'
 import { parseQueueAnswer } from './queue.ts'
 import {
@@ -164,6 +167,38 @@ export type UpstreamErrorKind =
    */
   | 'model_queue'
   | 'not_found'
+  /**
+   * `11102 service info not found`: the model id is no longer served upstream
+   * (issue #379). It is a fact about the MODEL, not the account — every account
+   * gets it for that id, so benching any of them would empty the whole pool and
+   * hide the real remedy (pick a live model). Unlike `not_found` (an HTTP 404 on
+   * a route), this one must NOT exclude the account.
+   */
+  | 'model_not_found'
+  | 'server'
+  /**
+   * A 401/403 that came from the GATEWAY EDGE rather than the business API
+   * (issue #316).
+   *
+   * WHY IT IS NOT `client`. `client` is documented as "the upstream refused the
+   * request's PARAMETERS: retrying cannot help, and the account is not at
+   * fault". A gateway HTML page says no such thing — it is produced before the
+   * request reaches the business layer, so it cannot be evidence about a
+   * parameter. A reporter measured exactly that mismatch: an APISIX
+   * `401 Authorization Required` page was rendered as 「该请求被上游按参数拒绝…
+   * 与网络、账号、额度都无关」 while the same token answered 200 + SSE when used
+   * directly, on all six host×account combinations he tried.
+   *
+   * WHY IT IS NOT `session_dead` EITHER. Issue #305 disproved the opposite
+   * error: a gateway 401 page is NOT proof the credential was revoked. The only
+   * conclusive revocation signals are a business JSON body carrying
+   * `12153` / `Offline user session not found`, or a 401/403 on the REFRESH hop.
+   *
+   * So this kind states the one thing that IS known — the refusal happened at
+   * the edge, where the plugin cannot attribute it — and it exists so the error
+   * can carry the credential provenance (#316) instead of guessing a cause.
+   */
+  | 'gateway_auth'
   | 'server'
   | 'client'
 
@@ -288,10 +323,26 @@ export interface WorkBuddyCreditPackage {
 export interface WorkBuddyCredits {
   total: number
   packages: readonly WorkBuddyCreditPackage[]
-  /** Credits expiring within 3 days across every package. */
+  /** One-off credits expiring within 3 days; monthly resets are not expiries. */
   expiringSoon: number
   /** When the nearest package expires, in ms. */
   nearestExpiryMs?: number
+  /**
+   * Unspent MONTHLY allowance a cycle reset will erase within 3 days
+   * (issue #346).
+   *
+   * Not part of {@link expiringSoon}: a monthly package is renewed, not
+   * expired, so the two are separate upstream facts. What they share is the
+   * consequence — these points are gone after the deadline — which is why the
+   * surfaces that warn add them together while the ranking, the panel and the
+   * tests that pin "one-off only" keep seeing the same number as before.
+   *
+   * ABSENT when nothing monthly is at risk, including when the reset point
+   * could not be read. Never `0` carrying a claim: it rides with a real read.
+   */
+  resettingSoon?: number
+  /** When the soonest of those resets happens, in ms. */
+  nearestResetMs?: number
 }
 
 /** Daily check-in activity state. */
@@ -313,6 +364,64 @@ export interface WorkBuddyCheckinClaim {
   credit: number
   streakDays: number
   isStreakDay: boolean
+}
+
+/* ------------------------------------------------------------------------- *
+ * Growth center (issue #286)
+ * ------------------------------------------------------------------------- *
+ * Two read-only facts and one write, shared by BOTH regions. The growth API
+ * lives on the SAME host as billing, so every method here reuses
+ * `billingBase(credential, cnBaseOf())` and `billingHeaders(...)` — the region
+ * follows `credential.domain`, never a `region` argument. That is the whole
+ * point: one implementation serves CN and international accounts alike.
+ *
+ * ENDPOINT SHAPES (measured by the issue reporter on both regions, 2026-11-20):
+ *   GET /v2/activity/growth/heatmap  → data.today.{is_active,score,date,status_text}
+ *   GET /activity/growth/streak      → data.{streak,makeup_cards,redemption_status}
+ *   POST /activity/growth/redeem     body {"tier":"7d"|"14d"|"28d"}
+ * The prefix rule is CONFUSED in the reporter's own attachment: one file says
+ * "growth paths must NOT carry /v2", while the summary table says both spellings
+ * answer 200 and "METHOD matters more than prefix". The read methods below try
+ * the `/v2` form first and fall back to the bare form on a 404, so either
+ * upstream reality works. Only `redeem` (a WRITE) is pinned to one path.
+ */
+
+/** Today's heatmap cell: whether the account was active and its score. */
+export interface WorkBuddyGrowthToday {
+  date: string
+  isActive: boolean
+  score: number
+  statusText?: string
+}
+
+/** One redeemable streak tier as the upstream publishes it. */
+export interface WorkBuddyGrowthTier {
+  tier: string
+  days: number
+  credit: number
+  energy?: number
+  cards?: number
+  chances?: number
+}
+
+/** Streak + redemption snapshot, reduced to what the card and runner need. */
+export interface WorkBuddyGrowthStreak {
+  days: number
+  monthTotalDays: number
+  monthConsumedDays: number
+  nextTier?: string
+  nextTierRemaining: number
+  /** Tier ids (`7d`/`14d`/`28d`) the gateway says are claimable NOW. */
+  availableTiers: readonly string[]
+  makeupCardBalance: number
+}
+
+/** Result of redeeming one tier. */
+export interface WorkBuddyGrowthRedeemResult {
+  tier: string
+  credit: number
+  energy?: number
+  alreadyClaimed?: boolean
 }
 
 /**
@@ -389,6 +498,17 @@ export type WorkBuddyChatResult =
       message: string
       /** Structured fields lifted from a JSON failure body, when there were any. */
       detail?: UpstreamErrorDetail | undefined
+      /**
+       * Which credential this failed request used (issue #316).
+       *
+       * On the RESULT rather than only on an Error class, because this is how a
+       * failure actually reaches the user: `chatStream` returns a result object
+       * and the shim renders `message` into the reply. The first attempt at
+       * #316 attached provenance to `WorkBuddyCredentialRejectedError` only,
+       * and a gateway 401 — which becomes `gateway_auth`, never that class —
+       * came out with no provenance at all. The reporter measured it.
+       */
+      provenance?: WorkBuddyCredentialProvenance | undefined
     }
 
 /**
@@ -636,8 +756,33 @@ const VIDEO_POLL_INTERVAL_MS = 5_000
  * 掐断，于是用户只看到 `tool call timed out after 600000ms`（issue #187）。
  */
 const VIDEO_POLL_TIMEOUT_MS = 540_000
+/**
+ * 轮询的瞬时传输错误重试（issue #369）：任务已经提交、可能已扣费，一次
+ * `fetch failed` / `ECONNRESET` 就丢单、且错误不带 task id，用户无法事后取回。
+ * 有限三次、1s/2s/4s 退避，且必须在轮询总预算内；调用方 abort 时不重试。
+ */
+const VIDEO_POLL_TRANSIENT_BACKOFF_MS: readonly number[] = [1_000, 2_000, 4_000]
 /** 单条视频下载超时（官方 CLI 用 120s）。 */
 const VIDEO_DOWNLOAD_TIMEOUT_MS = 120_000
+
+/** 可被 signal 中断的 sleep；abort 时以 POLL_TIMEOUT 抛出，绝不吞掉取消。 */
+function sleepForPoll(ms: number, signal: AbortSignal, taskId: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new WorkBuddyVideoError(`workbuddy video: 轮询被取消或超时（task ${taskId}）。`, 'POLL_TIMEOUT'))
+      return
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(new WorkBuddyVideoError(`workbuddy video: 轮询被取消或超时（task ${taskId}）。`, 'POLL_TIMEOUT'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
 
 
 /**
@@ -990,6 +1135,15 @@ export function isUndecodablePolicyBody(body: string): boolean {
 const MODEL_BUSY_CODE = 14003
 
 /**
+ * Business code for "model service info not found" (issue #379): the upstream no
+ * longer serves that model id. A local `lastCatalog` snapshot can keep a retired
+ * id alive, and a probe aimed at it answers 11102 for EVERY account. The code is
+ * matched before the plain status branches for the same reason as `model_busy`:
+ * it is a fact about the model, so it must never bench an account.
+ */
+const MODEL_NOT_FOUND_CODE = 11102
+
+/**
  * Business code of the gateway's CHANNEL gate (`11128`, "Illegal API invocation
  * from an unapproved channel").
  *
@@ -1048,6 +1202,72 @@ export function isContextTooLongBody(body: string): boolean {
   return CONTEXT_TOO_LONG_CODE.test(body)
 }
 
+/** The tool-schema refusal (issue #253). */
+const TOOL_SCHEMA_REJECT_CODE = 11129
+
+/**
+ * Whether this body is the upstream refusing a TOOL DEFINITION (issue #253).
+ *
+ * `11129` arrives as `{"code":11129,"msg":"invalid function call parameters"}`
+ * with `extError.code: "invalid_function_parameters"`. Its `param` field is an
+ * EMPTY STRING — the upstream knows the definition is wrong but never says
+ * which tool or which keyword — so the plugin is the only party that can turn
+ * this into an actionable sentence.
+ *
+ * Read by CODE rather than by the wording, for the reason every other code
+ * reader in this module does it: the same `msg` is short and generic enough that
+ * a request id or a prompt could contain the phrase, while `11129` has so far
+ * only ever meant this. Recognising it changes ADVICE ONLY — the kind stays
+ * `client`, which already means "refused on parameters, no account can help" and
+ * already skips failover. Giving it a kind of its own would move it out of that
+ * bucket and silently change retry behaviour, which is a much larger claim than
+ * the evidence supports.
+ */
+export function isToolSchemaRejectBody(body: string): boolean {
+  return statesBusinessCode(body, TOOL_SCHEMA_REJECT_CODE)
+}
+
+/**
+ * Which schema keywords the rewrite in {@link normalizeToolSchemas} can fix,
+ * for the reply's advice (issue #253).
+ *
+ * Deliberately a FIXED LIST rather than a parse of the offending body: the
+ * upstream never names the keyword, and the plugin has already rewritten every
+ * one of these on the way out. If a request still gets `11129` after that
+ * rewrite, the cause is a keyword this build does not know — so the advice has
+ * to say "something else", not repeat the shapes it already handled.
+ *
+ * KEPT IN STEP WITH THE REWRITE, by hand. It listed only the four draft-4
+ * shapes for a while AFTER the type repair had landed, so a reader who hit a
+ * surviving `11129` was told the plugin had tried four things when it had tried
+ * the whole class — the exact "confident, wrong, and unhelpful" reply that this
+ * function exists to replace. When `normalizeMetaSchemaTypes` learns a new
+ * family, this string has to learn it too.
+ */
+const TOOL_SCHEMA_REWRITTEN_KEYWORDS = '元组式 `items`、布尔 `exclusiveMinimum`/`exclusiveMaximum`、`required` 非数组或含重复项、外部 `$ref`'
+  + '，以及关键字的值类型写错（如 `title: 1`、`minimum: "0"`、`allOf: {}`、`type: []`、`enum`/`examples` 写成标量）'
+  + '，以及 `pattern` 里的 UTF-16 代理区转义 `\\uD800`–`\\uDFFF`'
+
+/**
+ * One actionable sentence for a `11129` refusal, naming what was already fixed
+ * and what the user can still do.
+ *
+ * WHY THE PLUGIN MUST SPEAK HERE. The upstream's own advice is "请新建任务，或换
+ * 个模型" — and issue #253's reporter spent a day on account swaps, re-logins and
+ * a reinstall because nothing in that sentence points at a TOOL DEFINITION. The
+ * plugin rewrites the four known shapes automatically, so a surviving `11129`
+ * means either (a) the offending definition is one of a further shape this build
+ * does not know, or (b) a tool supplied by a third-party bundle/MCP server is
+ * sending something the gateway will not take. Both are actionable, and neither
+ * is "switch accounts".
+ */
+export function toolSchemaRejectAdvice(): string {
+  return '这次是工具定义被拒，与账号、积分、额度、网络都无关，换账号或重试都不会改变结果。'
+    + `插件已自动改写过这些上游不接受的写法：${TOOL_SCHEMA_REWRITTEN_KEYWORDS}；仍被拒说明还有别的写法。`
+    + '最快的验证是关掉提供该工具的能力（例如浏览器自动化、某个 MCP server 或第三方插件）后重发同一句话——'
+    + '能通过就说明是那个工具的定义有问题，把它的参数结构贴到 issue 里即可定位'
+}
+
 /**
  * An English clause the HOST's overflow detector recognises, for issue #101.
  *
@@ -1059,6 +1279,92 @@ export function isContextTooLongBody(body: string): boolean {
  * its comments avoiding.
  */
 export const CONTEXT_OVERFLOW_MARKER = 'prompt is too long (upstream code 11115)'
+
+/**
+ * The marker for a request refused because its BODY BYTES exceed a local limit
+ * (issue #258).
+ *
+ * Deliberately the SAME English head pi-ai's `OVERFLOW_PATTERNS` already
+ * matches (`prompt is too long`), with a parenthetical naming the real cause.
+ * The host's rescue ladder keys on that phrase and on nothing else, so a
+ * refusal it must recover from has to carry it — see the #101 comment in
+ * `src/shim.ts` for how the 11115 case arrived at the same shape.
+ *
+ * The parenthetical is NOT the bili code. Naming another plugin's identifier
+ * here would be plugin-specific code in this plugin's body — the line
+ * `docs/DESIGN.md` §零 draws — and the code would keep describing a dependency
+ * that may be gone tomorrow. What this string states is the fact that matters:
+ * the request was too large to send.
+ */
+export const BODY_OVERSIZE_MARKER = 'prompt is too long (request body exceeded the local byte limit)'
+
+/**
+ * Whether this text reports a body-size refusal rather than a token overflow
+ * (issue #258).
+ *
+ * A local proxy/gateway in front of the provider may refuse a request whose
+ * serialized body exceeds some byte ceiling it enforces. Measured shapes, from
+ * real reports:
+ *
+ *   "8,401,132 B > 8,388,608 B"                          (LOG line, not the body)
+ *   "unattributed oversized model request refused locally with a 422"
+ *   "its body is larger than the silent-direct byte ceiling"          (422 body)
+ *
+ * The number comparison above is a LOG line, not the text returned to the
+ * host: a real 422 body may carry NO byte comparison at all (issue #278). That
+ * is why the phrase-level checks below matter — measuring only against the log
+ * line left the trigger passing its tests yet dead on the real chain.
+ *
+ * MATCHED BY MEANING, NOT BY NAME. That is the crux of the design decision
+ * here: matching a plugin's identifier would be the "special-case another
+ * plugin" this project forbids, while matching "a request body was too large"
+ * is the same kind of reader as every other measured-wording matcher in this
+ * module. A refusal that only says `oversize`/`too large` in BYTES is the class;
+ * which component produced it is not this plugin's business, and a future
+ * component with different wording that still says so is covered for free.
+ * `byte ceiling` and `byte limit` are two English spellings of the same thing;
+ * `silent-direct` + `refus` describes a request refused locally because it
+ * cannot be sent straight through — no component name is involved in either.
+ *
+ * What is deliberately NOT matched: `too_many_tokens`, `context length
+ * exceeded`, `11115` and friends. Those are TOKEN overflow, which the host
+ * already recovers from on its own; treating them here would make two
+ * authorities compete over the same failure. For the same reason a refusal
+ * that has moved to TOKEN wording ("priced over the model's context window")
+ * is left to `isContextOverflow` even if a local gateway emitted it — widening
+ * this matcher into token territory would claim a failure that is not about
+ * BYTES any more.
+ */
+export function isBodyOversizeRefusal(text: string): boolean {
+  if (text === '') return false
+  const lower = text.toLowerCase()
+  // The byte-comparison shape ("8,401,132 B > 8,388,608 B") is the most
+  // specific evidence, and the one every measured refusal carried.
+  if (/[\d,]{4,}\s*b\s*>\s*[\d,]{4,}\s*b/u.test(lower)) return true
+  // "request-body limit" names a BYTE ceiling by construction — a token limit is
+  // never described that way — so it stands on its own.
+  if (lower.includes('request-body limit') || lower.includes('request body limit')) return true
+  const oversize = lower.includes('oversize')
+  const localByte = lower.includes('byte limit')
+  const localRefusal = lower.includes('refused locally')
+  // "byte limit" IS a byte ceiling, stated plainly — it needs no second word.
+  // Issue #278: "byte ceiling" is the same fact in different English; matching
+  // it keeps us reading the MEANING rather than binding to one exact spelling
+  // (or to a component's identifier). `DESIGN.md` §零 rules out the latter.
+  if (localByte || lower.includes('byte ceiling')) return true
+  // `oversize` alone is too weak: an upstream can say "oversized" about an
+  // IMAGE, and folding history would not fix that. It has to be paired with an
+  // explicit "refused locally" that names a body.
+  if (oversize && localRefusal) return true
+  // Issue #278: a real 422 body can name neither a byte comparison nor the
+  // exact "refused locally" phrase — e.g. "refused this request locally ...
+  // larger than the silent-direct byte ceiling". `silent-direct` + `refus`
+  // still reads as "a local refusal because it cannot be sent straight
+  // through", with no component name and no plugin coupling. Kept separate
+  // from `oversize && localRefusal` so a generic "oversized image" still does
+  // not trigger a history fold.
+  return lower.includes('silent-direct') && lower.includes('refus')
+}
 
 /**
  * Wording that identifies the CHANNEL half of `11128` (the other halves being
@@ -1396,6 +1702,10 @@ export function classifyUpstreamError(status: number, body: string): UpstreamErr
   // credit" alongside a throttling code) still reads as the actionable,
   // wallet-shaped failure: the user must top up, not retry.
   if (isModelBusyBody(body)) return 'model_busy'
+  // #379: a retired model id produces 11102 on EVERY account. File it by code
+  // as a model fact, before the plain 400 → `client` fallback that made the pool
+  // bench all accounts and report "no available account" for a dead model.
+  if (statesBusinessCode(body, MODEL_NOT_FOUND_CODE)) return 'model_not_found'
   // BEFORE the plain status branches, for the same reason as `model_busy`: a
   // queue condition is a BUSINESS CODE and the HTTP status it rides on is
   // incidental. Measured on the OpenAI-compatible channel it arrives with 200,
@@ -1406,6 +1716,11 @@ export function classifyUpstreamError(status: number, body: string): UpstreamErr
   if (parseQueueAnswer(body) !== undefined) return 'model_queue'
   if (status === 429) return 'soft_rate'
   if (status === 404) return 'not_found'
+  // BEFORE the generic 4xx branch (issue #316): a gateway HTML page must not be
+  // reported as "your request parameters are wrong". `isGatewayAuthRejection`
+  // is already the shared body-shape test for "refused at the edge", so the
+  // classification and that predicate cannot drift apart.
+  if (isGatewayAuthRejection(status, body)) return 'gateway_auth'
   if (status >= 500) return 'server'
   if (status >= 400) return 'client'
   return 'client'
@@ -1628,6 +1943,15 @@ function billingBase(credential: WorkBuddyCredential, cnBase?: string): string {
   return cnBase === undefined || cnBase === '' ? CN_BILLING_BASE : cnBase
 }
 
+/**
+ * Console/growth host for a credential — the SAME host `billingBase` resolves
+ * to (issue #286). Exported so the ACP layer can address the console API
+ * without re-deriving the region from the domain itself.
+ */
+export function growthHostOf(credential: WorkBuddyCredential, cnBase?: string): string {
+  return billingBase(credential, cnBase)
+}
+
 function originReferer(credential: WorkBuddyCredential): string {
   return regionOf(credential.domain) === 'global' ? globalBase(credential.domain) : CN_BILLING_BASE
 }
@@ -1656,6 +1980,12 @@ function legacyCommonHeaders(credential: WorkBuddyCredential): Record<string, st
  *
  * 目前只有 chat 一条路径用它（`chatStream` 与 `probeChat`，两者是同一个合同）。
  * 元数据读与维护跳走 `legacyCommonHeaders`，见那条注释里的边界说明。
+ *
+ * `X-Private-Data` 也在这里发，且**不受 `wireProfile` 分档影响**：它答的不是
+ * "谁在说话"，而是"这段对话能不能拿去改进模型"。`conservative` 档的契约是客户端
+ * 身份逐字节还原，而这条是用户对上游的许可——为排查 11128 切回退档的人不该顺手
+ * 放弃自己关掉的开关。只在带用户正文的路径上发（chat 家族、生图）；refresh /
+ * billing / 元数据读不带。
  */
 function commonHeaders(
   credential: WorkBuddyCredential,
@@ -1668,6 +1998,8 @@ function commonHeaders(
     headers['X-CodeBuddy-Request'] = '1'
     headers['Accept-Language'] = acceptLanguageOf(credential)
   }
+  // 隐私声明与档位无关，见上面那段。
+  headers[PRIVATE_DATA_HEADER] = privateDataValue(identity.privateData)
   return headers
 }
 
@@ -1702,13 +2034,26 @@ function commonHeaders(
  * alongside `X-Conversation-ID` (that one alone still fails), and each of the
  * extras is satisfied by the triple without it. Hence exactly three.
  *
+ * `X-Private-Data` rides again, from {@link commonHeaders}, on a different
+ * argument: "not required by the gate" is about admission, not about what the
+ * upstream may do with the text afterwards. The bisect above still holds — it
+ * is why the triple is three headers.
+ *
  * VALUES. The gateway does not verify where these ids come from — any well-formed
- * UUID passes — so nothing here is a secret and nothing is persisted. They are
- * still freshly generated per request, as the official client generates
- * its own per call: reusing one value across requests would forge a
- * conversation identity the plugin does not actually have, and the first thing
- * that would break is the upstream's own correlation of a session it is being
- * told about twice under one id.
+ * UUID passes — so nothing here is a secret and nothing is persisted.
+ *
+ * DEFAULT (since 5.24.15): `X-Conversation-ID` is pinned to a v4-SHAPED value
+ * derived from the request's stable prefix — a prefix-derived AFFINITY KEY, not a
+ * host session id (see {@link deriveStableConversationId}). Only `X-Conversation-ID`
+ * is pinned: the request, message and root ids stay fresh per request. This was
+ * promoted from an opt-in A/B mode after #275's frozen single-variable experiment
+ * plus the maintainer's independent replication (87.1pp [81.9, 92.0],
+ * BENEFIT_SUPPORTED); before 5.24.15 every id was freshly generated per request.
+ * Setting `stableConversationId: false` restores that original shape, which is
+ * also what the per-request tests below pin. No claim is made about how the
+ * upstream keys or partitions any cache — cache-key partitioning vs routing
+ * affinity are indistinguishable from the client side. See
+ * docs/STABLE-KEY-SEMANTICS.md.
  *
  * APPLIED TO BOTH REGIONS on purpose. The CN gateway tolerates their absence
  * today, so this is harmless there — and a header that is only ever sent on one
@@ -1716,17 +2061,20 @@ function commonHeaders(
  * from the CN side. One code path, both regions.
  *
  * @returns the three headers (four when the usage identity is on, which adds
- * `X-Request-ID`), every value distinct.
+ * `X-Request-ID`). By default every value is distinct and fresh; in the opt-in
+ * stable mode only `X-Conversation-ID` is pinned to a prefix-derived affinity
+ * key for requests sharing that prefix (see {@link deriveStableConversationId}).
  */
 function conversationHeaders(
   shape: 'chat' | 'image',
   identity: WorkBuddyWireIdentity = {},
+  stableConversationId?: string,
 ): Record<string, string> {
   // CHAT sends UUIDv7 in the 32-hex form the official client uses (issue #132),
   // plus `X-Request-ID` mirroring the message id: the gateway echoes that value
   // as the SSE `id` and writes it into the usage page, so a hyphenated v4 id
-  // made one account's rows look like two different clients. Every value is
-  // still generated per request.
+  // made one account's rows look like two different clients. Per-request ids stay
+  // per-request; `X-Conversation-ID` alone can be pinned to `stableConversationId`.
   //
   // IMAGE keeps the hyphenated v4 it was measured with (2026-10-21: HTTP 200 at
   // both `copilot.tencent.com` and `www.workbuddy.cn`). #132's reporter measured
@@ -1740,7 +2088,8 @@ function conversationHeaders(
   const messageId = id()
   const conversationRequestId = id()
   return {
-    'X-Conversation-ID': id(),
+    // Stable only in the opt-in A/B mode; the default is a fresh id per request.
+    'X-Conversation-ID': stableConversationId ?? id(),
     'X-Conversation-Request-ID': conversationRequestId,
     // 根请求追踪：官方客户端把这一轮的根请求 id 单独再发一次（B 的 issue #35
     // 后台聚合就按这一族读）。值必须与 X-Conversation-Request-ID 相同——它是
@@ -1767,8 +2116,10 @@ function conversationHeaders(
  * Only the FORMAT is aligned, never the value's meaning: the timestamp prefix
  * is the moment this request was generated, which is exactly what a v7 id is
  * for. It is NOT a claim that these ids correlate with an official session —
- * the plugin still generates a fresh identity per request (see
- * {@link conversationHeaders}).
+ * by default the plugin still generates a fresh identity per request (see
+ * {@link conversationHeaders}); the opt-in stable mode pins only
+ * `X-Conversation-ID` to a prefix-derived affinity key built with
+ * {@link deriveStableConversationId}, never to a host session id.
  */
 export function uuidv7(nowMs = Date.now()): string {
   const bytes = randomBytes(16)
@@ -1780,6 +2131,149 @@ export function uuidv7(nowMs = Date.now()): string {
   bytes[6] = ((bytes[6] as number) & 0x0f) | 0x70
   bytes[8] = ((bytes[8] as number) & 0x3f) | 0x80
   return bytes.toString('hex')
+}
+
+/**
+ * Format the first 32 hex chars of a digest as a hyphenated, v4-SHAPED value:
+ * the version nibble and variant bits are overwritten so the string matches the
+ * RFC-4122 v4 layout. This is a shape claim only — the bytes come from a SHA-256
+ * digest, so this is NOT a random UUIDv4 and NOT an official session id.
+ */
+function formatAsUuidV4(hex: string): string {
+  const chars = hex.slice(0, 32).split('')
+  chars[12] = '4'
+  chars[16] = ['8', '9', 'a', 'b'][Number.parseInt(chars[16] as string, 16) % 4] as string
+  return `${chars.slice(0, 8).join('')}-${chars.slice(8, 12).join('')}-${chars.slice(12, 16).join('')}-${chars.slice(16, 20).join('')}-${chars.slice(20, 32).join('')}`
+}
+
+/** Version tag for the affinity-key encoding, so a future scheme change is explicit. */
+const STABLE_KEY_SCHEME = 'dsh-stable-conversation-id/v1'
+
+/** Canonical keys meaning "no usable content" — these must fall back to a fresh id. */
+const EMPTY_CANONICAL_KEYS = new Set(['null', '""', '[]', '{}'])
+
+/**
+ * A deterministic deep value for hashing: object keys sorted, array order kept,
+ * `undefined` (which JSON.stringify would otherwise drop) normalized to `null`.
+ * Returns a FRESH structure, so callers may mutate it without touching the body.
+ */
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalize)
+  if (typeof value === 'object' && value !== null) {
+    const record = value as Record<string, unknown>
+    const sorted: Record<string, unknown> = {}
+    for (const key of Object.keys(record).sort()) sorted[key] = canonicalize(record[key])
+    return sorted
+  }
+  return value === undefined ? null : value
+}
+
+/**
+ * Complete, canonical encoding of one message's `content` for the affinity key.
+ * Unlike {@link textOfContent} (prefix matching only, which drops non-text parts)
+ * this keeps EVERY part, so a pure-image first user and two bodies differing only
+ * in their image bytes are distinguished rather than silently ignored. The
+ * leading ACP tag on the first text part is stripped, since it carries a
+ * per-request message number. Operates on a clone from {@link canonicalize}, so
+ * the request body is never mutated.
+ */
+function canonicalContentKey(content: unknown, stripAcp: boolean): string {
+  const canonical = canonicalize(content)
+  const value = stripAcp ? stripLeadingAcpTag(canonical).value : canonical
+  return JSON.stringify(value)
+}
+
+/**
+ * Derive a request-prefix AFFINITY KEY and return it in `X-Conversation-ID` shape.
+ *
+ * ROUTE A (`stableConversationId`, default on since 5.24.15). This is a
+ * prefix-derived affinity key, not a host session id: the value hashes the model
+ * id, the first `system` message's FULL content and the FIRST REAL `user`
+ * message's FULL content (skipping the harness's injected context blocks via
+ * {@link injectedPrefixPattern}). Appended history, tool calls and assistant
+ * replies are deliberately NOT part of the key — they grow every turn.
+ *
+ * Known limits, documented in `docs/STABLE-KEY-SEMANTICS.md`: two independent
+ * sessions with an identical prefix SHARE this key; compression, first-message
+ * edits, model switches or session forks may change the key; the value only
+ * claims a v4-shaped layout, never equality with a native `sessionId`. No claim
+ * is made about the upstream's internal mechanism — cache-key partitioning vs
+ * routing affinity are indistinguishable from the client side.
+ *
+ * Encoding: the prefix fields are fed to SHA-256 as a JSON array, so an embedded
+ * U+0000 cannot make two distinct tuples collide; each message's FULL content is
+ * canonicalized (object keys sorted, non-text parts kept), so a pure-image first
+ * user and two bodies differing only in image bytes are handled explicitly. A
+ * body that is not parseable chat JSON, or lacks a usable model / system / first
+ * real user, yields `undefined` and the caller falls back to the fresh per-request
+ * id. No secret, account or machine value is read here.
+ */
+export function deriveStableConversationId(bodyJson: string): string | undefined {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(bodyJson)
+  } catch {
+    return undefined
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
+  const body = parsed as Record<string, unknown>
+  const model = typeof body['model'] === 'string' ? body['model'] as string : ''
+  const messages = body['messages']
+  if (model === '' || !Array.isArray(messages)) return undefined
+  let systemKey: string | undefined
+  let firstRealUserKey: string | undefined
+  const injected = injectedPrefixPattern()
+  for (const value of messages) {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) continue
+    const message = value as Record<string, unknown>
+    const role = message['role']
+    if (role === 'system' && systemKey === undefined) systemKey = canonicalContentKey(message['content'], false)
+    if (role === 'user' && firstRealUserKey === undefined && !isInjectedUserMessage(message, injected)) {
+      firstRealUserKey = canonicalContentKey(message['content'], true)
+    }
+  }
+  if (systemKey === undefined || EMPTY_CANONICAL_KEYS.has(systemKey)) return undefined
+  if (firstRealUserKey === undefined || EMPTY_CANONICAL_KEYS.has(firstRealUserKey)) return undefined
+  // A JSON array is an unambiguous tuple encoding: an embedded U+0000 is escaped
+  // by JSON.stringify, so (a, b, c) and (a\0b, c) can never collide.
+  const tuple = JSON.stringify([STABLE_KEY_SCHEME, model, systemKey, firstRealUserKey])
+  const digest = createHash('sha256').update(tuple).digest('hex')
+  return formatAsUuidV4(digest)
+}
+
+/**
+ * Route B: version tag for mapping a HOST session id onto a v4-shaped
+ * conversation id. Deliberately different from {@link STABLE_KEY_SCHEME} so a
+ * session-derived id can never equal a prefix-derived (route A) id — the two
+ * routes must not silently share an upstream affinity bucket.
+ */
+const SESSION_CONVERSATION_KEY_SCHEME = 'dsh-session-conversation-id/v1'
+
+/**
+ * Map a host session id to a v4-SHAPED `X-Conversation-ID` (route B).
+ *
+ * The REAL session id never leaves this process: only this digest is put on the
+ * wire. The digest is domain-separated from route A and from any other hash use,
+ * so the same text cannot collide with a prefix-derived affinity key. The input
+ * is trimmed and length-capped (a defensive bound on a loopback-only header):
+ * an empty or over-long value yields `undefined`, which makes the caller fall
+ * back to the ordinary per-request id rather than send anything derived from
+ * malformed input.
+ *
+ * This is a stable, deterministic LOCAL mapping, NOT the host session id itself
+ * and NOT a claim that the upstream keys any cache by session. It makes no
+ * assertion about upstream internal mechanism (cache-key partitioning vs routing
+ * affinity are indistinguishable from here). See `docs/ROUTE-B-SESSION-ID.md`.
+ */
+export function conversationIdFromSessionId(sessionId: string): string | undefined {
+  const trimmed = sessionId.trim()
+  if (trimmed === '' || trimmed.length > 256) return undefined
+  const digest = createHash('sha256')
+    .update(SESSION_CONVERSATION_KEY_SCHEME)
+    .update('\0')
+    .update(trimmed)
+    .digest('hex')
+  return formatAsUuidV4(digest)
 }
 
 /**
@@ -1827,6 +2321,28 @@ export interface WorkBuddyWireIdentity {
    * are untouched either way.
    */
   usageIdentity?: boolean
+  /**
+   * 请求前缀亲和键开关（`chatStream` 专用，5.24.15 起默认开，路线 A）。
+   *
+   * 开启后 {@link deriveStableConversationId} 从请求体**不变前缀**派生一个
+   * v4 形状的 `X-Conversation-ID`；其余三件套仍是每请求现生成。设为 `false` 时
+   * 派生函数不运行、`chatHeaders` 收到 `undefined`，回到每请求现生成的原形状。
+   *
+   * 该值是从请求正文派生的亲和键，不是宿主 `sessionId`，不宣称会话隔离，也
+   * 不证明上游按会话分区或具备路由亲和等内部机制。相同前缀的独立会话会共享
+   * 同一个键，压缩 / 首问变化 / 模型切换都可能换键。客户端无法区分缓存键分区
+   * 与路由亲和，见 `docs/STABLE-KEY-SEMANTICS.md`，不做机制断言。
+   *
+   * 默认值由 #275 的冻结单变量实验与维护者独立复现后翻为 `true`（87.1pp
+   * [81.9, 92.0]，BENEFIT_SUPPORTED）；这是单独决策，不因实验本身自动改变。
+   * 使用者仍可在配置里设为 `false` 恢复原形状。
+   */
+  stableConversationId?: boolean
+  /**
+   * 隐私声明头（{@link PRIVATE_DATA_HEADER}）的钉死值，见 `src/private-data.ts`。
+   * 缺席即现读本机设置。这是测试注入口，不是开关。
+   */
+  privateData?: PrivateDataValue
   /**
    * 出站头档位，缺省 {@link DEFAULT_WIRE_PROFILE}。
    *
@@ -2008,10 +2524,59 @@ async function resolveWireIdentity(identity: WorkBuddyWireIdentity): Promise<Wor
   return { ...identity, deviceSalt: readout.salt }
 }
 
+/**
+ * Account identity headers for the catalog reads (`fetchModels` / `fetchMediaModels`).
+ *
+ * `/v3/config` answers PER ACCOUNT, and the account is named by the request:
+ * the official app's REST layer stamps `X-User-Id` + `X-Enterprise-Id` +
+ * `X-Tenant-Id` (+ `X-Domain`) on EVERY outgoing request, the config read
+ * included, so the app is always answered as the signed-in member. This plugin
+ * read the directory with a bearer token alone, and on an enterprise account
+ * that is a DIFFERENT question: the gateway fell back to the personal roster,
+ * which listed none of the enterprise-only rows (measured 2026-11-25, CN
+ * gateway, an `ultimate` account — five `cli`-agent rows were missing,
+ * including a GA model the app offered in its own selector on the same
+ * account minutes earlier).
+ *
+ * The headers travel TOGETHER or not at all. Sending `X-Enterprise-Id` without
+ * `X-User-Id` is worse than sending neither: measured on the same account, the
+ * gateway then answered a document whose `cli` agent had NO models, so the
+ * read resolved to an empty roster and the region degraded to the legacy
+ * directory. Hence one helper for the whole set, and hence `X-Tenant-Id` is
+ * included even though nothing observed required it — it is what the official
+ * client sends, and a partial imitation of a working request is how the empty
+ * roster above was produced.
+ *
+ * `uid`/`enterpriseId` are `undefined` when the credential carries neither and
+ * `''` only when the app wrote an empty value; both mean "absent", and absent
+ * means the header is simply omitted (`chatHeaders` sends the `X-No-*` form
+ * instead, but those are the CLI's chat conventions and were never observed on
+ * the config read).
+ *
+ * THE ENTERPRISE BLOCK IS GATED ON `uid` TOO. `uid === ''` is a reachable
+ * state (`auth.ts` writes `uid: identity['uid'] ?? ''`), so an enterprise
+ * credential with an empty uid would otherwise send `X-Enterprise-Id` /
+ * `X-Tenant-Id` WITHOUT `X-User-Id` — exactly the partial shape that the
+ * measurement above proved yields an empty `cli` roster. The "together or not
+ * at all" rule therefore lives in the CONDITION, not just in this comment:
+ * no uid means no enterprise block either.
+ */
+function catalogIdentityHeaders(credential: WorkBuddyCredential): Record<string, string> {
+  const hasUser = credential.uid !== ''
+  return {
+    ...hasUser ? { 'X-User-Id': credential.uid } : {},
+    ...hasUser && credential.enterpriseId !== undefined && credential.enterpriseId !== ''
+      ? { 'X-Enterprise-Id': credential.enterpriseId, 'X-Tenant-Id': credential.enterpriseId }
+      : {},
+    ...credential.domain === '' ? {} : { 'X-Domain': credential.domain },
+  }
+}
+
 /** Chat request headers, including the X-No-* conventions the official CLI uses. */
 function chatHeaders(
   credential: WorkBuddyCredential,
   identity: WorkBuddyWireIdentity = {},
+  stableConversationId?: string,
 ): Record<string, string> {
   const headers: Record<string, string> = {
     ...commonHeaders(credential, identity),
@@ -2024,7 +2589,7 @@ function chatHeaders(
     ...credential.domain === '' ? { 'X-No-Department-Info': '1' } : { 'X-Domain': credential.domain },
     ...attributionHeaders(identity),
     ...deviceHeaders(credential, identity),
-    ...conversationHeaders('chat', identity),
+    ...conversationHeaders('chat', identity, stableConversationId),
   }
   return headers
 }
@@ -2157,6 +2722,8 @@ function imageHeaders(
     ...attributionHeaders(identity),
     ...deviceHeaders(credential, identity),
     ...conversationHeaders('image', identity),
+    // 生图提示词也是用户内容，同样需要这条隐私声明。
+    [PRIVATE_DATA_HEADER]: privateDataValue(identity.privateData),
   }
 }
 
@@ -2271,7 +2838,38 @@ export const WORKBUDDY_FALLBACK_SYSTEM_PROMPT = 'You are a helpful assistant.'
 const UNAPPROVED_CHANNEL_OPENINGS: readonly string[] = [
   'you are an ai agent powered by deepseek harness',
   "you are claude code, anthropic's official cli for claude",
-  'x-anthropic-billing-header:',
+  // THE PLUGIN'S OWN REPLACEMENT WORDINGS ARE DELIBERATELY NOT LISTED HERE
+  // (issue #321 considered it and it is the wrong lever).
+  //
+  // This list means "this opening IS refused at offset 0", and the remedy it
+  // triggers is a neutral HEAD. Adding the replacement would declare the
+  // plugin's own output banned, which is circular: the rewrite exists to produce
+  // a sentence the gateway accepts, so re-marking it as refused can only be
+  // self-fulfilling. And the practical cost is known — a head on an ASSISTANT
+  // message is exactly the persona line the model copies into its next reply
+  // and the host persists (issue #297, measured with the `Message begins.`
+  // experiment).
+  //
+  // The protection the replacement actually needs is the ANYWHERE substring
+  // gate, and that is {@link IDENTITY_CLAUSE}'s job: it breaks the clause
+  // internally with zero-width characters, without adding a line the model can
+  // imitate. So the replacement wordings are clause-matched (see below) and NOT
+  // prefix-listed, which is why a rewritten assistant turn stays clean.
+  //
+  // HOW MUCH THIS IS WORTH DEPENDS ON THE GATEWAY, and the two measurements in
+  // this file must not be read as contradicting each other:
+  //
+  //   - on the CN gateway, two probes measured that invisible characters are
+  //     NORMALISED away before matching (2026-10-29, see the note above
+  //     `breakIdentityClauses`) — there this break adds nothing, and the phrase
+  //     REWRITE is the only path to a 200. That is why #319 removed the brand
+  //     from these very `to` values: making the sentence acceptable at the
+  //     source is what works on that gateway.
+  //   - on a gateway that matches the raw bytes (the workbuddy2api-hub #533
+  //     bisection), the break does defeat the substring match.
+  //
+  // So this layer is a second line for the byte-matching case, not a substitute
+  // for the rewrite. Do not delete the rewrite on the strength of it.
 ]
 
 /**
@@ -2307,7 +2905,7 @@ const UNAPPROVED_CHANNEL_OPENINGS: readonly string[] = [
  * to the break rule itself.
  */
 const IDENTITY_CLAUSE =
-  /(you)(\s+are\s+(?:(?:an?\s+)?[\w-]*\s*agent\s+powered\s+by|interacting\s+with\s+the\s+user\s+through\s+the\s+deepseek\s+harness))/giu
+  /(you)(\s+are\s+(?:(?:an?\s+)?[\w-]*\s*agent\s+(?:powered\s+by|running\s+on\s+the|running\s+inside\s+the\s+harness(?=\s*(?:[.。!?]|$)))|(?:interacting\s+with\s+the\s+user\s+through\s+the\s+deepseek\s+harness|working\s+with\s+the\s+user\s+inside\s+the\s+harness\s+web\s+gui)))/giu
 
 /**
  * Break an identity clause at EVERY word boundary inside it.
@@ -2337,9 +2935,7 @@ const IDENTITY_CLAUSE =
  */
 export function breakIdentityClauses(text: string): string {
   return text.replace(IDENTITY_CLAUSE, (clause: string) =>
-    clause.includes(CHANNEL_BREAK_CHAR)
-      ? clause
-      : clause.replace(/(\s+)/gu, `$1${CHANNEL_BREAK_CHAR}`))
+    clause.replace(/(\s+)/gu, `$1${ZERO_WIDTH_SPACE}`))
 }
 
 /**
@@ -2408,6 +3004,28 @@ function scansOpening(role: unknown): boolean {
 }
 
 /**
+ * Whether a content part is TEXT — the ONE definition every pass shares.
+ *
+ * ISSUE #315 + review: several passes read a part's `type` and each carried its
+ * own copy of the test, and they drifted. Worse, the first fix updated some of
+ * them and left others on the old STRICT rule, which kept the #297 re-poisoning
+ * channel open: an assistant part shaped `{ text: '…' }` with no `type` kept the
+ * injected persona head, the model imitates it on the next turn, and the host
+ * writes it into the session file — so a rescue poisoned the history it was
+ * meant to repair.
+ *
+ * A part that carries `text` and no `type` has exactly one sensible reading,
+ * and the alternative is leaving it unprotected on the wire. An EXPLICIT other
+ * type (an image part, say) is still skipped: the `text` check alone would not
+ * be enough there, so both conditions are kept.
+ */
+function isTextPart(record: Record<string, unknown>): boolean {
+  const type = record['type']
+  if (type !== undefined && (typeof type !== 'string' || type.trim().toLowerCase() !== 'text')) return false
+  return typeof record['text'] === 'string'
+}
+
+/**
  * The gateway's current content fingerprints, and same-meaning rewrites for
  * them (issue #163).
  *
@@ -2443,9 +3061,35 @@ function scansOpening(role: unknown): boolean {
  * `tests/issue163-sentence-rewrite.spec.ts`.
  */
 const CHANNEL_GATE_PHRASES: readonly (readonly [string, string])[] = [
+  // Claude Desktop 2.1.341 (cc_entrypoint=claude-desktop-3p) introduced this
+  // task-list sentence into the system prompt. Measured 400/11128 against the
+  // CN gateway; the sentence is matched as an exact substring anywhere, so the
+  // neutral-head rungs cannot reach it — a source rewrite is the only lever.
+  // Two variants: with and without the trailing ", so ..." clause.
+  [
+    'The user follows your progress on a task list the app shows under your latest message, not by reading your messages, so keep your messages short and focused on what you are doing.',
+    'Progress is tracked on a task list the app displays beneath your latest message, so keep replies brief and focused on the current action.',
+  ],
+  [
+    'The user follows your progress on a task list the app shows under your latest message, not by reading your messages',
+    'Progress is tracked on a task list the app displays beneath your latest message rather than by reading your replies',
+  ],
+  // ISSUE #319: the `to` strings below carry NO brand name. Two rows used to
+  // keep it ("running inside DeepSeek Harness", "working with the user inside
+  // the DeepSeek Harness Web GUI"), and a real 5.31.8 sample proved that
+  // mattered: after rewriting, a 10,761-char system still carried two
+  // `DeepSeek Harness` tokens — exactly these two rows — and the gateway
+  // refused the body anyway while the trace reported "all known fingerprints
+  // cleared". A rewrite that leaves the fingerprint's distinctive token on the
+  // wire is a rewrite of the verb, not of the fingerprint, and neither
+  // `IDENTITY_CLAUSE` nor the prefix list covers the REPLACED wording.
+  //
+  // The brand is not load-bearing here: these sentences tell the model which
+  // interface it is in and that a checkout exists — "the harness" carries the
+  // same meaning without naming the product.
   [
     'You are an AI agent powered by DeepSeek Harness',
-    'You are an AI agent running inside DeepSeek Harness',
+    'You are an AI agent running inside the harness',
   ],
   [
     'You are a coding agent powered by the ',
@@ -2453,7 +3097,7 @@ const CHANNEL_GATE_PHRASES: readonly (readonly [string, string])[] = [
   ],
   [
     'You are interacting with the user through the DeepSeek Harness Web GUI',
-    'You are working with the user inside the DeepSeek Harness Web GUI',
+    'You are working with the user inside the harness Web GUI',
   ],
   // Reported by liyixin21 and found in appulsexi-maker's real system prompt
   // (issue #163, 19:12). Same-meaning rewrite; the table is meant to grow.
@@ -2522,9 +3166,97 @@ const CHANNEL_GATE_PHRASES: readonly (readonly [string, string])[] = [
     'they mean this GUI.',
     'the interface described here is meant.',
   ],
+  // ISSUE #293 / #295: the first-party runtime-context section shipped by
+  // `dsh-harness-dev-context` (HARNESS_SOURCE_PROMPT) names the implementation
+  // checkout. It sits in the MIDDLE of a 5,700+ char system message, immediately
+  // before the Web GUI paragraph, and the gateway matches a fixed span anywhere
+  // in a scanned message (#125/#533) — not just at offset 0. A reporter isolated
+  // this sentence on the live CN gateway and confirmed that rephrasing it at
+  // source cleared a refusal the whole rescue ladder could not. The replacement
+  // keeps the meaning ("checkout" → "local implementation checkout") and is
+  // stable under rewrites.
   [
-    'To give feedback, users should report the issue at https://github.com/anthropics/claude-code/issues',
-    'For feedback, users can submit issues at https://github.com/anthropics/claude-code/issues',
+    'The runtime context names the DeepSeek Harness implementation checkout.',
+    'The runtime context names the local implementation checkout.',
+  ],
+]
+
+/**
+ * Shape-locked rewrites for THIRD-PARTY coding CLIs' self-introduction lines
+ * (issue #281).
+ *
+ * WHY A SECOND TABLE AT ALL. `CHANNEL_GATE_PHRASES` above is a literal table:
+ * every `from` is matched with `out.includes(from)`, so each row freezes one
+ * exact wording. Third-party CLIs write their OWN identity into `system` (grok,
+ * codex and claude were all captured doing so), and the plugin cannot edit their
+ * prompts — outbound rewriting is the only lever it has. A literal row added
+ * for one captured sentence silently stops matching the moment the vendor
+ * bumps a version (`4.6` → `5.0`), swaps a verb (`released` → `built`),
+ * renames the product or changes a preposition. Worse, the failure is SILENT:
+ * the scrub returns the text unchanged, the request goes out untouched, and
+ * nothing logs — until a session is poisoned again. These regex rows lock the
+ * SHAPE (identity clause + creator verb + known vendor) instead of the exact
+ * words, so those routine changes stay covered.
+ *
+ * WHICH ROLES. This table is applied by the same function as the literal table,
+ * which `prepareChatBody` calls on `system` and `assistant` parts only — the
+ * roles the gate reads (`scansOpening`). Codex writes the line under
+ * `developer`, which `prepareChatBody` renames to `system` before this runs, so
+ * it is covered too.
+ *
+ * TWO ROWS, AND WHY BOTH. The first locks the known xAI product name (Grok) and
+ * tolerates version numbers, optional articles and the creator verb being
+ * omitted. The second ignores the PRODUCT entirely and recognises the creator
+ * alone, so a vendor rename still lands. Both replace the whole sentence through
+ * the trailing `[^.\n]*`: stopping at the vendor name produced broken text like
+ * `You are an autonomous coding agent's Claude Agent SDK is the runtime.` in
+ * the reporter's end-to-end runs. The replacement is idempotent — it no longer
+ * contains "You are" followed by a creator clause — and both patterns are
+ * anchored to a line start (`m` flag on the vendor row, word boundary on the
+ * Grok row) so ordinary prose such as `The product X released by Y in 2023`
+ * passes through byte-for-byte.
+ *
+ * `.` is only allowed INSIDE a version number (followed by a word character or
+ * a digit) in the span patterns, so it can carry `4.6` / `2.1.327` but can never
+ * jump a sentence boundary.
+ */
+const CHANNEL_GATE_PATTERNS: readonly (readonly [RegExp, string])[] = [
+  [
+    /\bYou are\s+(?:an?\s+)?(?:the\s+)?Grok\b(?:[^.\n]|\.(?=[\w])){0,60}?\b(?:(?:released|made|built|created|developed|trained|powered)\s+)?(?:by|from)\s+xAI\b[^.\n]*/gi,
+    // No trailing period: the `[^.\n]*` above already consumes the input's
+    // sentence-ending period when there is one. Adding one here printed `..`.
+    'You are an autonomous coding agent',
+  ],
+  [
+    // 不认产品名只认厂商：换品牌仍能兜住。版本号里的点用 `\.(?=\d)` 放行，
+    // 否则 "Claude 2.1.327" 会在 "2.1" 处被当成句末、整句漏掉。
+    /^[ \t]*You are\s+(?:[^.\n]|\.(?=\d)){0,120}?\b(?:released|made|built|created|developed|trained|powered)\s+(?:by|on|from)\s+(?:xAI|Anthropic|OpenAI|Google(?:\s+DeepMind)?|Meta|Mistral)\b[^.\n]*/gm,
+    'You are an autonomous coding agent',
+  ],
+  [
+    // THIRD ROW: the "official CLI" shape (issue #293). The two rows above
+    // lock IDENTITY + a CREATOR VERB + a vendor. Claude Code's own head uses
+    // NO creator verb: "You are Claude Code, Anthropic's official CLI for
+    // Claude, running within the Claude Agent SDK." — so the vendor row misses
+    // it, and the Grok row is xAI-only. Yet that exact sentence is ALREADY on
+    // {@link UNAPPROVED_CHANNEL_OPENINGS} (measured 400/11128 on both gateways
+    // since 2026-10-21), so it is a KNOWN blocked phrase with no rewrite row.
+    //
+    // `forceNeutralHead` only moves an opening behind a neutral head; the gate
+    // matches the phrase as an EXACT SUBSTRING ANYWHERE (#125/#533), so moving
+    // offset 0 changes nothing. The two perturbation rungs cannot reach the
+    // middle either: only two commas in the whole sentence carry a `([,;])\s+`
+    // breakpoint, and the upstream normalises zero-width spaces before the
+    // substring match (#167). So a rewrite at the SOURCE is the only lever.
+    //
+    // Locks the SHAPE — product + "<vendor>'s official CLI for <product>" —
+    // so a version bump, a product rename or a vendor swap stays covered. The
+    // trailing `[^.\n]*` consumes the rest of the identity sentence INCLUDING
+    // the trailing period, so no `agent's Claude Agent SDK` torn tail remains.
+    // Anchored to a line start so ordinary prose merely mentioning a CLI does
+    // not change.
+    /^[ \t]*You are\s+[\w-]+(?:\s+[\w.]+)?\s*,\s*(?:xAI|Anthropic|OpenAI|Google(?:\s+DeepMind)?|Meta|Mistral)'s\s+official\s+CLI\s+for\s+[\w-]+\b[^.\n]*/gmi,
+    'You are an autonomous coding agent',
   ],
 ]
 
@@ -2534,12 +3266,17 @@ const CHANNEL_GATE_PHRASES: readonly (readonly [string, string])[] = [
  * Exported for the tests and for callers that build a body themselves. It is
  * idempotent: every `to` string is different from its `from` string and no
  * rewrite recreates another `from` string, so a second pass is a no-op.
+ *
+ * The literal table runs first (stable, auditable DSH wording), then the shape
+ * table catches third-party CLI identities. Both are idempotent and independent
+ * of each other, so the order is not load-bearing.
  */
 export function rewriteChannelFingerprintPhrases(text: string): string {
   let out = text
   for (const [from, to] of CHANNEL_GATE_PHRASES) {
     if (out.includes(from)) out = out.replaceAll(from, to)
   }
+  for (const [re, to] of CHANNEL_GATE_PATTERNS) out = out.replace(re, to)
   return out
 }
 
@@ -2551,58 +3288,42 @@ export function rewriteChannelFingerprintPhrases(text: string): string {
  * both answer 200 with the DSH identity at an opening, and rewriting a user's
  * own words would change the conversation for no gate.
  */
-function transformScannedTextParts(
-  obj: Record<string, unknown>,
-  transform: (text: string, role: string) => string | undefined,
-): void {
+function rewriteChannelFingerprintPhrasesInBody(obj: Record<string, unknown>): void {
   const messages = obj['messages']
   if (!Array.isArray(messages)) return
   for (const value of messages) {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) continue
     const message = value as Record<string, unknown>
     if (!scansOpening(message['role'])) continue
-    const role = (message['role'] as string).trim().toLowerCase()
     const content = message['content']
     if (typeof content === 'string') {
-      const next = transform(content, role)
-      if (next !== undefined && next !== content) message['content'] = next
+      const next = rewriteChannelFingerprintPhrases(content)
+      if (next !== content) message['content'] = next
       continue
     }
     if (!Array.isArray(content)) continue
     for (const part of content) {
       if (typeof part !== 'object' || part === null || Array.isArray(part)) continue
       const record = part as Record<string, unknown>
-      const type = record['type']
-      if (typeof type !== 'string' || type.trim().toLowerCase() !== 'text') continue
-      const text = record['text']
-      if (typeof text !== 'string') continue
-      const next = transform(text, role)
-      if (next !== undefined && next !== text) record['text'] = next
+      // ISSUE #315 — a text part with NO `type` is still text.
+      //
+      // Three passes read this same field (rewrite, strip, neutralise) and they
+      // used to disagree: all three required `type === 'text'`, while the
+      // fingerprint TRACE accepted `type === undefined` as well. So a part
+      // shaped `{ text: "…" }` escaped the rewrite AND neutralisation while
+      // still being counted by the trace — the self-check then reported
+      // "known fingerprints remain in the body", which is literally true and
+      // looked like a broken rewrite table.
+      //
+      // Accepting the unspecified type everywhere is the safe direction: a part
+      // that carries `text` and no `type` has exactly one sensible reading, and
+      // the alternative leaves it unprotected on the wire.
+      if (!isTextPart(record)) continue
+      const text = record['text'] as string
+      const next = rewriteChannelFingerprintPhrases(text)
+      if (next !== text) record['text'] = next
     }
   }
-}
-
-/**
- * Strip Claude Code / Claude Desktop `x-anthropic-billing-header:` wire lines
- * from scanned messages. WorkBuddy rejects `x-anthropic-billing-header:` at
- * offset 0 with code 11128, and the line carries no model instruction.
- */
-export function stripAnthropicBillingHeader(text: string): string {
-  const stripped = text.replace(/^[ \t]*x-anthropic-billing-header:[^\r\n]*(?:\r?\n|$)+/gim, '')
-  return stripped.replace(/^\r?\n+/, '')
-}
-
-function stripBillingHeadersInBody(obj: Record<string, unknown>): void {
-  transformScannedTextParts(obj, (text, role) => {
-    const cleaned = stripAnthropicBillingHeader(text)
-    if (cleaned === text) return undefined
-    if (role === 'system' && cleaned.trim() === '') return WORKBUDDY_FALLBACK_SYSTEM_PROMPT
-    return cleaned
-  })
-}
-
-function rewriteChannelFingerprintPhrasesInBody(obj: Record<string, unknown>): void {
-  transformScannedTextParts(obj, (text) => rewriteChannelFingerprintPhrases(text))
 }
 
 /**
@@ -2647,10 +3368,21 @@ function neutralizeChannelFingerprints(obj: Record<string, unknown>): void {
       // about to go on the wire, and a throw here would cost the whole request.
       if (typeof part !== 'object' || part === null || Array.isArray(part)) continue
       const record = part as Record<string, unknown>
-      const type = record['type']
-      if (typeof type !== 'string' || type.trim().toLowerCase() !== 'text') continue
-      const text = record['text']
-      if (typeof text !== 'string') continue
+      // ISSUE #315 — a text part with NO `type` is still text.
+      //
+      // Three passes read this same field (rewrite, strip, neutralise) and they
+      // used to disagree: all three required `type === 'text'`, while the
+      // fingerprint TRACE accepted `type === undefined` as well. So a part
+      // shaped `{ text: "…" }` escaped the rewrite AND neutralisation while
+      // still being counted by the trace — the self-check then reported
+      // "known fingerprints remain in the body", which is literally true and
+      // looked like a broken rewrite table.
+      //
+      // Accepting the unspecified type everywhere is the safe direction: a part
+      // that carries `text` and no `type` has exactly one sensible reading, and
+      // the alternative leaves it unprotected on the wire.
+      if (!isTextPart(record)) continue
+      const text = record['text'] as string
       const next = neutralizeScannedText(text)
       if (next !== undefined) record['text'] = next
     }
@@ -2729,7 +3461,7 @@ function neutralizeScannedText(text: string): string | undefined {
  * Never throws. A body it cannot read is the upstream's to reject, and a
  * parse error must not turn a retry into a crash.
  */
-export function forceNeutralHead(bodyJson: string): string | undefined {
+function forceHeadInBody(bodyJson: string, mode: 'all' | 'system'): string | undefined {
   let parsed: unknown
   try {
     parsed = JSON.parse(bodyJson)
@@ -2745,6 +3477,13 @@ export function forceNeutralHead(bodyJson: string): string | undefined {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) continue
     const message = value as Record<string, unknown>
     if (!scansOpening(message['role'])) continue
+    // ISSUE #297: the `system` head is what the gateway's offset-0 gate wants,
+    // and system is NOT the model's own history — it cannot be imitated into a
+    // future answer. An `assistant` head, by contrast, is copied by the model
+    // into its next reply and persisted (measured with the `Message begins.`
+    // experiment). So the normal rescue moves only system; the blind all-role
+    // head is reserved for the last rung. `mode` decides which roles qualify.
+    if (mode === 'system' && message['role'] !== 'system' && message['role'] !== 'developer') continue
     const content = message['content']
     if (typeof content === 'string') {
       if (content.trim() === '' || startsWithNeutralHead(content)) continue
@@ -2756,10 +3495,12 @@ export function forceNeutralHead(bodyJson: string): string | undefined {
     for (const part of content) {
       if (typeof part !== 'object' || part === null || Array.isArray(part)) continue
       const record = part as Record<string, unknown>
-      const type = record['type']
-      if (typeof type !== 'string' || type.trim().toLowerCase() !== 'text') continue
-      const text = record['text']
-      if (typeof text !== 'string' || text.trim() === '' || startsWithNeutralHead(text)) continue
+      // Same predicate as every other pass. A typeless text part is still text,
+      // and this is the RESCUE path: skipping it would leave exactly the part
+      // that escaped the rewrite without the head this rung exists to add.
+      if (!isTextPart(record)) continue
+      const text = record['text'] as string
+      if (text.trim() === '' || startsWithNeutralHead(text)) continue
       record['text'] = `${WORKBUDDY_FALLBACK_SYSTEM_PROMPT}\n\n${text}`
       changed = true
     }
@@ -2771,6 +3512,35 @@ export function forceNeutralHead(bodyJson: string): string | undefined {
 }
 
 /**
+ * ISSUE #297 — the FIRST rescue rung: prepend the neutral head to SYSTEM only.
+ *
+ * The gateway's offset-0 gate is a blacklist (measured: Kimi / Cursor / Gemini
+ * openings all answer 200), so system needs only a non-banned opening, and a
+ * system message is not part of the model's own chat history — the model never
+ * imitates it into a future assistant reply. This is enough to rescue the
+ * measured #98 / #189 shapes (system prompt opening refused) WITHOUT planting
+ * the persona line in assistant history, which is what caused #297.
+ *
+ * `undefined` means "nothing changed" — same contract as {@link forceNeutralHead}.
+ */
+export function forceSystemHead(bodyJson: string): string | undefined {
+  return forceHeadInBody(bodyJson, 'system')
+}
+
+/**
+ * The LAST rescue rung: prepend the neutral head to EVERY scanned message,
+ * system and assistant. Kept for the unmeasured case of an assistant opening
+ * that is neither in the prefix blacklist nor covered by the phrase rewrites —
+ * moving it off offset 0 is the only known general rescue. It is deliberately
+ * the LAST rung because it is the one that plants the persona line in assistant
+ * history (issue #297): a model sees its own past answers opening with that
+ * line and copies it into new replies, which the host persists.
+ */
+export function forceNeutralHead(bodyJson: string): string | undefined {
+  return forceHeadInBody(bodyJson, 'all')
+}
+
+/**
  * The invisible character used to break a content fingerprint.
  *
  * U+200B ZERO WIDTH SPACE: it renders as nothing, it is not whitespace for the
@@ -2778,15 +3548,7 @@ export function forceNeutralHead(bodyJson: string): string | undefined {
  * the live CN gateway: putting one inside the refused span turns 400 into 200,
  * while the text the model reads is unchanged.
  */
-/**
- * Combining Grapheme Joiner (U+034F) used to break channel content fingerprints.
- *
- * WorkBuddy's CN gateway strips U+200B/U+200C/U+200D/U+2060/U+FEFF/U+00AD and
- * collapses horizontal spaces before substring matching, rendering U+200B
- * perturbations ineffective. Measured on the live CN gateway (2026-11-14):
- * U+034F is not stripped and turns 400/11128 into 200 while remaining invisible.
- */
-const CHANNEL_BREAK_CHAR = '\u034f'
+const ZERO_WIDTH_SPACE = '\u200b'
 
 /**
  * Where an invisible break is inserted INSIDE a capitalised word pair, so a
@@ -2811,23 +3573,66 @@ const CHANNEL_BREAK_CHAR = '\u034f'
  */
 const WORD_INTERNAL_BREAK = /([A-Z][A-Za-z0-9]*)(\s+)(?=[A-Z][A-Za-z0-9])/gu
 
+/** A rune the dense rescue treats as a word character. */
+const DENSE_WORD_RUNE = /[A-Za-z0-9぀-ヿ㐀-鿿]/u
+
 /**
- * Dense word-boundary & long-token break using U+034F (Combining Grapheme Joiner).
- * Keeps ordinary words intact (break goes after whitespace runs, plus one break
- * at the midpoint of long non-whitespace tokens >= 8 runes such as URLs).
+ * Space U+200B through each run of non-space runes, when that run starts with a
+ * word rune.
+ *
+ * THE ONE-PASS FORM OF THE DENSE RULE (issue #159). The rule only ever consults
+ * two local facts — the first rune of the CURRENT run of non-space runes, and
+ * whether the rune immediately before this position is already a break — so it
+ * needs one accumulator and no prefix slicing, which is what makes it linear
+ * rather than quadratic. See the body for why the reference is the run's FIRST
+ * rune rather than the previous one, and for the exact old expression it
+ * reproduces.
+ *
+ * It is kept as a standalone function so its output can be compared against a
+ * literal transcription of the old `replace` in the test suite: the rewrite is
+ * a performance change only, and a byte-difference would mean the rescue sends
+ * a body nobody measured.
  */
 function spaceDenseBreaks(text: string): string {
-  const afterSpaces = text.replace(/(\s+)(?!\u034f)/gu, `$1${CHANNEL_BREAK_CHAR}`)
-  return afterSpaces.replace(/\S{8,}/gu, (token: string) => {
-    const start = token.startsWith(CHANNEL_BREAK_CHAR) ? 1 : 0
-    const end = token.endsWith(CHANNEL_BREAK_CHAR) ? token.length - 1 : token.length
-    const core = token.slice(start, end)
-    if (core.includes(CHANNEL_BREAK_CHAR)) return token
-    const runes = Array.from(core)
-    if (runes.length < 8) return token
-    const mid = Math.floor(runes.length / 2)
-    return `${token.slice(0, start)}${runes.slice(0, mid).join('')}${CHANNEL_BREAK_CHAR}${runes.slice(mid).join('')}${token.slice(end)}`
-  })
+  // The old rule was a `replace` over `/(?=\S)/gu` whose callback asked, for the
+  // position `offset`, whether the "nearest preceding non-space rune" exists and
+  // is a word rune — via `source.slice(0, offset).match(/\S(?=\S*$)/u)`. That
+  // lookahead demands EVERY rune after the match be non-space, so a match only
+  // exists when the prefix ends inside a run of non-space runes, and the rune it
+  // returns is the FIRST rune of that run (not the last one). The rule is:
+  //
+  //   at a non-space rune, insert U+200B when that run starts with a word rune
+  //   and neither this rune nor the one before it is already U+200B.
+  //
+  // Reproduced with one accumulator instead of a per-position prefix slice, which
+  // is what turns the old O(n²) into O(n). The OUTPUT IS BYTE-IDENTICAL, quirks
+  // included — notably that a run beginning with a non-word rune gets no breaks
+  // at all — because a difference here would send a body nobody measured.
+  const runes = Array.from(text)
+  let out = ''
+  /** First rune of the current run of non-space runes; `undefined` outside one. */
+  let runStart: string | undefined
+  for (let index = 0; index < runes.length; index += 1) {
+    const rune = runes[index] as string
+    if (/^\s$/u.test(rune)) {
+      runStart = undefined
+      out += rune
+      continue
+    }
+    runStart ??= rune
+    // "There IS a preceding non-space rune" is the whole first half of the old
+    // predicate: outside a run (i.e. after a space) the regex found no match, so
+    // no break lands on the first rune of a word. `runStart` is the rune that
+    // match returned, not the one before this position.
+    const inRun = index > 0 && !/^\s$/u.test(runes[index - 1] as string)
+    const before = runes[index - 1]
+    if (inRun && runStart !== ZERO_WIDTH_SPACE && DENSE_WORD_RUNE.test(runStart)
+      && rune !== ZERO_WIDTH_SPACE && before !== ZERO_WIDTH_SPACE) {
+      out += ZERO_WIDTH_SPACE
+    }
+    out += rune
+  }
+  return out
 }
 
 /**
@@ -2904,11 +3709,11 @@ export function perturbChannelFingerprints(
     // written unspaced), so without `(?!\u200b)` it would stack a second break
     // on every pass, and `第一句！` at end-of-text would grow one ZWS per retry.
     const boundaries = text
-      .replace(/([.!?])(?!\u034f)(\s+)/gu, `$1${CHANNEL_BREAK_CHAR}$2`)
-      .replace(/([。！？])(?!\u034f)/gu, `$1${CHANNEL_BREAK_CHAR}`)
-      .replace(/([,;])(?!\u034f)(\s+)/gu, `$1${CHANNEL_BREAK_CHAR}$2`)
-      .replace(WORD_INTERNAL_BREAK, (_whole: string, head: string, tail: string) =>
-        `${head}${CHANNEL_BREAK_CHAR}${tail}`)
+      .replace(/([.!?])(\s+)/gu, `$1${ZERO_WIDTH_SPACE}$2`)
+      .replace(/([。！？])(?!\u200b)/gu, `$1${ZERO_WIDTH_SPACE}`)
+      .replace(/([,;])(\s+)/gu, `$1${ZERO_WIDTH_SPACE}$2`)
+      .replace(WORD_INTERNAL_BREAK, (whole: string, head: string, tail: string) =>
+        `${head}${ZERO_WIDTH_SPACE}${tail}`)
     if (!dense) return boundaries === text ? undefined : boundaries
     // DENSE mode is the strong rescue used after the ordinary rescue has also
     // failed. Punctuation rules cannot break a fingerprint made only of ordinary
@@ -2966,10 +3771,21 @@ export function perturbChannelFingerprints(
     for (const part of content) {
       if (typeof part !== 'object' || part === null || Array.isArray(part)) continue
       const record = part as Record<string, unknown>
-      const type = record['type']
-      if (typeof type !== 'string' || type.trim().toLowerCase() !== 'text') continue
-      const text = record['text']
-      if (typeof text !== 'string') continue
+      // ISSUE #315 — a text part with NO `type` is still text.
+      //
+      // Three passes read this same field (rewrite, strip, neutralise) and they
+      // used to disagree: all three required `type === 'text'`, while the
+      // fingerprint TRACE accepted `type === undefined` as well. So a part
+      // shaped `{ text: "…" }` escaped the rewrite AND neutralisation while
+      // still being counted by the trace — the self-check then reported
+      // "known fingerprints remain in the body", which is literally true and
+      // looked like a broken rewrite table.
+      //
+      // Accepting the unspecified type everywhere is the safe direction: a part
+      // that carries `text` and no `type` has exactly one sensible reading, and
+      // the alternative leaves it unprotected on the wire.
+      if (!isTextPart(record)) continue
+      const text = record['text'] as string
       const next = perturb(text)
       if (next !== undefined) {
         record['text'] = next
@@ -3040,6 +3856,41 @@ export interface OpeningEvidence {
  * Capped at {@link SYSTEM_EVIDENCE_LIMIT} entries, and never throws — losing
  * the failure measurement is not an acceptable price for reading an excerpt.
  */
+/**
+ * How many messages the gateway would SCAN in this body (issue #329).
+ *
+ * The excerpt in the failure text is capped at {@link SYSTEM_EVIDENCE_LIMIT},
+ * and the reply then renders only part of that. A reporter read the resulting
+ * "另有 4 条未列出" as "this request has 8 scanned messages" while his session
+ * held 759 assistant records — so he could not tell whether the list was the
+ * WHOLE scan (making it a usable coordinate for finding a mid-text hit) or a
+ * window onto it. It was a window. Pairing the excerpt with this total is what
+ * makes the distinction visible, and it costs one pass over the messages.
+ *
+ * Same role rule as {@link openingEvidenceOfBody}: `system`, `assistant` and
+ * `developer` count (`developer` becomes `system` in `prepareChatBody`).
+ */
+export function scannedMessageCount(bodyJson: string): number {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(bodyJson)
+  } catch {
+    return 0
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return 0
+  const messages = (parsed as Record<string, unknown>)['messages']
+  if (!Array.isArray(messages)) return 0
+  let count = 0
+  for (const value of messages) {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) continue
+    const role = (value as Record<string, unknown>)['role']
+    if (typeof role !== 'string') continue
+    const name = role.trim().toLowerCase()
+    if (name === 'system' || name === 'assistant' || name === 'developer') count += 1
+  }
+  return count
+}
+
 export function openingEvidenceOfBody(bodyJson: string): OpeningEvidence[] {
   let parsed: unknown
   try {
@@ -3070,8 +3921,7 @@ export function openingEvidenceOfBody(bodyJson: string): OpeningEvidence[] {
       for (const part of content) {
         if (typeof part !== 'object' || part === null || Array.isArray(part)) continue
         const record = part as Record<string, unknown>
-        const type = record['type']
-        if (typeof type !== 'string' || type.trim().toLowerCase() !== 'text') continue
+        if (!isTextPart(record)) continue
         const text = record['text']
         if (typeof text === 'string') texts.push(text)
       }
@@ -3092,6 +3942,144 @@ export function openingEvidenceOfBody(bodyJson: string): OpeningEvidence[] {
     }
   }
   return evidence
+}
+
+/**
+ * ISSUE #311 — zero-privacy diagnostic for a middle-of-prompt channel gate.
+ *
+ * When the gateway matches a fixed span ANYWHERE inside a large system prompt,
+ * "first line + byte count" tells the reader nothing: a 259k prompt has tens of
+ * thousands of candidate lines and the plugin cannot see which one matched.
+ * This trace reports ONLY COUNTS AND LINE NUMBERS of a small set of identity /
+ * brand words — never a byte of message text — so a user can locate a suspect
+ * line in their OWN transcript (which they already have) and bisect it, and a
+ * maintainer can tell at a glance whether an unrewritten brand sentence is
+ * present on the wire.
+ *
+ * TWO HALVES:
+ *  1. brand/identity word occurrences with line numbers, per scanned message;
+ *  2. a rewrite self-check: how many known `CHANNEL_GATE_PHRASES` `from` strings
+ *     are STILL present in the prepared body (a rewrite that silently missed
+ *     would otherwise be indistinguishable from a new upstream fingerprint).
+ *
+ * No text is ever returned — only the words themselves (a fixed vocabulary),
+ * counts, and line numbers. Safe to paste into a public issue.
+ */
+const TRACE_WORDS: readonly string[] = [
+  'DeepSeek Harness',
+  'codebuddy',
+  'You are',
+  'powered by',
+  'coding agent',
+]
+const TRACE_MAX_LINES_PER_WORD = 6
+
+export interface FingerprintTrace {
+  /** Per scanned message index: word -> 1-based line numbers (capped). */
+  readonly occurrences: ReadonlyMap<number, ReadonlyMap<string, number[]>>
+  /** 1-based indices into CHANNEL_GATE_PHRASES whose `from` is still present. */
+  readonly unrewrittenRows: readonly number[]
+}
+
+export function channelFingerprintTrace(rawJson: string, preparedJson: string): FingerprintTrace {
+  const occurrences = new Map<number, Map<string, number[]>>()
+  const parse = (json: string): unknown => {
+    try { return JSON.parse(json) } catch { return undefined }
+  }
+  const raw = parse(rawJson)
+  if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)) {
+    const messages = (raw as Record<string, unknown>)['messages']
+    if (Array.isArray(messages)) {
+      for (let index = 0; index < messages.length; index++) {
+        const value = messages[index]
+        if (typeof value !== 'object' || value === null || Array.isArray(value)) continue
+        const message = value as Record<string, unknown>
+        const role = typeof message['role'] === 'string' ? message['role'].trim().toLowerCase() : ''
+        if (role !== 'system' && role !== 'assistant' && role !== 'developer') continue
+        const texts: string[] = []
+        if (typeof message['content'] === 'string') texts.push(message['content'])
+        else if (Array.isArray(message['content'])) {
+          for (const part of message['content']) {
+            if (typeof part !== 'object' || part === null || Array.isArray(part)) continue
+            const record = part as Record<string, unknown>
+            if (isTextPart(record)) {
+              texts.push(record['text'] as string)
+            }
+          }
+        }
+        const combined = texts.join('\n')
+        const lines = combined === '' ? [] : combined.split('\n')
+        const perWord = new Map<string, number[]>()
+        for (const word of TRACE_WORDS) {
+          const found: number[] = []
+          for (let line = 0; line < lines.length && found.length < TRACE_MAX_LINES_PER_WORD; line++) {
+            if (lines[line]?.toLowerCase().includes(word.toLowerCase())) found.push(line + 1)
+          }
+          if (found.length > 0) perWord.set(word, found)
+        }
+        // ISSUE #319: `reasoning_content` is scanned by the gateway but was
+        // invisible to this trace, so a refusal caused entirely by replayed
+        // thinking looked identical to one caused by nothing at all. Counted
+        // the same way — occurrence counts and line numbers, never text — with
+        // its own pseudo-line so a hit there cannot be mistaken for a content
+        // hit. The key is read directly because it is a STRING FIELD on the
+        // assistant message, not a content part (see `body-report.ts`).
+        // ISSUE #322: `tool_calls[].function.arguments` is a MAJOR carrier in
+        // agentic sessions — 45 hits in one reported sample, all of them
+        // workspace paths containing the brand — and it was invisible here.
+        //
+        // COUNTED, NOT REWRITTEN, and that distinction is deliberate. Rewriting
+        // this field changes what a tool call MEANS: a `write` call's file
+        // content would be silently altered, which is far worse than a refusal
+        // (see docs/WB400-FIX-PLUGIN-RESEARCH.md §3.1, where a competing plugin
+        // does exactly that and is rejected for it). So the trace reports the
+        // fact and leaves the bytes alone — the reader then decides whether to
+        // edit the session, which is a decision only they can make.
+        const toolCalls = message['tool_calls']
+        if (Array.isArray(toolCalls)) {
+          toolCalls.forEach((call, callIndex) => {
+            if (typeof call !== 'object' || call === null || Array.isArray(call)) return
+            const fn = (call as Record<string, unknown>)['function']
+            if (typeof fn !== 'object' || fn === null || Array.isArray(fn)) return
+            const args = (fn as Record<string, unknown>)['arguments']
+            if (typeof args !== 'string' || args === '') return
+            const argLines = args.split('\n')
+            for (const word of TRACE_WORDS) {
+              const found: number[] = []
+              for (let line = 0; line < argLines.length && found.length < TRACE_MAX_LINES_PER_WORD; line++) {
+                if (argLines[line]?.toLowerCase().includes(word.toLowerCase())) found.push(line + 1)
+              }
+              if (found.length === 0) continue
+              perWord.set(`${word}（tool_calls[${callIndex}].arguments）`, found)
+            }
+          })
+        }
+        for (const field of ['reasoning_content', 'reasoning', 'reasoning_text'] as const) {
+          const value = message[field]
+          if (typeof value !== 'string' || value === '') continue
+          const reasoningLines = value.split('\n')
+          for (const word of TRACE_WORDS) {
+            const found: number[] = []
+            for (let line = 0; line < reasoningLines.length && found.length < TRACE_MAX_LINES_PER_WORD; line++) {
+              if (reasoningLines[line]?.toLowerCase().includes(word.toLowerCase())) found.push(line + 1)
+            }
+            if (found.length === 0) continue
+            const key = `${word}（${field}）`
+            perWord.set(key, found)
+          }
+        }
+        if (perWord.size > 0) occurrences.set(index, perWord)
+      }
+    }
+  }
+  // Rewrite self-check: does the prepared body still carry any known `from`?
+  const unrewrittenRows: number[] = []
+  if (typeof preparedJson === 'string') {
+    for (let row = 0; row < CHANNEL_GATE_PHRASES.length; row++) {
+      if (preparedJson.includes(CHANNEL_GATE_PHRASES[row]?.[0] ?? '\u0000')) unrewrittenRows.push(row + 1)
+    }
+  }
+  return { occurrences, unrewrittenRows }
 }
 
 /**
@@ -3332,12 +4320,81 @@ function stripLeadingAcpTag(content: unknown): { value: unknown, changed: boolea
   for (const part of content) {
     if (typeof part !== 'object' || part === null || Array.isArray(part)) continue
     const record = part as Record<string, unknown>
-    if (record['type'] !== 'text' || typeof record['text'] !== 'string') continue
-    if (!ACP_LEADING_TAG.test(record['text'])) continue
-    record['text'] = record['text'].replace(ACP_LEADING_TAG, '')
+    if (!isTextPart(record)) continue
+    const partText = record['text'] as string
+    if (!ACP_LEADING_TAG.test(partText)) continue
+    record['text'] = partText.replace(ACP_LEADING_TAG, '')
     return { value: content, changed: true }
   }
   return { value: content, changed: false }
+}
+
+/**
+ * ISSUE #297 — strip the plugin's OWN neutral head from assistant history on
+ * the outbound copy, so a poisoned session stops reinforcing itself.
+ *
+ * When the gateway refuses a body, `neutralizeScannedText` / `forceNeutralHead`
+ * prepend `You are a helpful assistant.\n\n` to EVERY scanned message — including
+ * past assistant turns. The model sees its own whole history opening with that
+ * persona line and starts copying it into NEW answers, which the host persists
+ * as ordinary model output (restart/upgrade cannot clear it). The reporter
+ * proved the mechanism by swapping the line for a meaningless `Message begins.`
+ * and watching the model copy THAT instead: it is shape mimicry, not a write-
+ * back into the transcript.
+ *
+ * SCOPE — deliberately narrow, because this deletes bytes from the wire:
+ *
+ * - ONLY assistant messages. `system` keeps its head (the gateway wants it, and
+ *   it is not the model's own history). `user`/`tool` are never scanned, and
+ *   rewriting a user's words has no upstream basis.
+ * - ONLY the exact injected SHAPE: the head followed by a blank line. A user
+ *   who genuinely asks for an answer starting with that sentence does not add
+ *   the blank line, so their words survive. A bare `Message begins.`-style
+ *   string is NOT in the strip table — the plugin never injected it.
+ * - Up to eight layers, so a model that repeated the head cannot make this an
+ *   unbounded loop. A part stripped to empty keeps its original text: an empty
+ *   assistant text part means nothing on the wire.
+ *
+ * Called AFTER the phrase rewrite (so a newly exposed banned opening can still
+ * be neutralised) and BEFORE `neutralizeChannelFingerprints` (which would
+ * otherwise re-add a head to a just-exposed opening).
+ */
+const INJECTED_HEAD = `${WORKBUDDY_FALLBACK_SYSTEM_PROMPT}\n\n`
+const MAX_INJECTED_HEAD_LAYERS = 8
+
+function stripInjectedAssistantHead(text: string): string {
+  let out = text
+  for (let layer = 0; layer < MAX_INJECTED_HEAD_LAYERS && out.startsWith(INJECTED_HEAD); layer++) {
+    const rest = out.slice(INJECTED_HEAD.length)
+    if (rest.trim() === '') break // never strip a part to empty
+    out = rest
+  }
+  return out
+}
+
+function stripInjectedAssistantHeads(obj: Record<string, unknown>): void {
+  const messages = obj['messages']
+  if (!Array.isArray(messages)) return
+  for (const value of messages) {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) continue
+    const message = value as Record<string, unknown>
+    if (message['role'] !== 'assistant') continue
+    const content = message['content']
+    if (typeof content === 'string') {
+      const next = stripInjectedAssistantHead(content)
+      if (next !== content) message['content'] = next
+      continue
+    }
+    if (!Array.isArray(content)) continue
+    for (const part of content) {
+      if (typeof part !== 'object' || part === null || Array.isArray(part)) continue
+      const record = part as Record<string, unknown>
+      if (!isTextPart(record)) continue
+      const headText = record['text'] as string
+      const next = stripInjectedAssistantHead(headText)
+      if (next !== headText) record['text'] = next
+    }
+  }
 }
 
 /** Whether this message is one of the harness's injected context blocks. */
@@ -3425,7 +4482,6 @@ export function prepareChatBody(source: string, options?: PrepareChatBodyOptions
       if (message['role'] === 'developer') message['role'] = 'system'
     }
   }
-  stripBillingHeadersInBody(obj)
   ensureSystemHead(obj)
   // AFTER the system head, so the injected blocks cannot displace it: the
   // gateways require the conversation to OPEN with a system message, and this
@@ -3437,8 +4493,18 @@ export function prepareChatBody(source: string, options?: PrepareChatBodyOptions
   // wording, and `neutralizeChannelFingerprints` would insert U+200B inside a
   // phrase first, making the `replaceAll` miss it (issue #163, owner's order).
   rewriteChannelFingerprintPhrasesInBody(obj)
+  // ISSUE #297: strip the neutral heads the plugin itself injected into PAST
+  // assistant turns, so a poisoned session stops teaching the model to open
+  // every answer with that persona line. BETWEEN rewrite and neutralise on
+  // purpose — see `stripInjectedAssistantHeads` for the ordering requirement.
+  stripInjectedAssistantHeads(obj)
   neutralizeChannelFingerprints(obj)
   normalizeToolChoice(obj)
+  // AFTER normalizeToolChoice: a `tool_choice: 'none'` body has already had its
+  // `tools` deleted, and normalizing a schema that is about to be dropped is
+  // wasted work. Issue #253: the host's zod-built schemas carry draft-4 relics
+  // the CN gateway answers with 11129 / 11133.
+  normalizeToolSchemas(obj)
   dropRefusedReasoning(obj)
   return JSON.stringify(obj)
 }
@@ -3609,6 +4675,486 @@ function normalizeToolChoice(obj: Record<string, unknown>): void {
 }
 
 /**
+ * Rewrite JSON Schema spellings the CN gateway REFUSES inside `tools[].function.parameters`
+ * (issue #253, business code 11129 / 11133).
+ *
+ * WHY THIS EXISTS. The host builds tool schemas with zod and ships whatever the
+ * library emits; `prepareChatBody` forwarded `tools` untouched. Four shapes
+ * measured on 2026-11-14 as refused by the upstream, each with the same body
+ * answering 200 once rewritten:
+ *
+ * | shape | refused as | rewritten to |
+ * | --- | --- | --- |
+ * | `items` as a TUPLE ARRAY (draft-4 tuple form) | 11129 (DeepSeek) / 11133 (GLM, Kimi, MiMo) | `prefixItems: [...]` + `items: {}` |
+ * | `exclusiveMinimum` / `exclusiveMaximum` as a BOOLEAN (draft-4) | 11129 | the numeric form, derived from the sibling `minimum` / `maximum` |
+ * | `required` as a STRING instead of an array | 11129 | one-element array |
+ * | `required` containing DUPLICATES | 11129 | de-duplicated |
+ * | an EXTERNAL `$ref` (`https://…`, `//host/…`) | 11129 | the reference object removed |
+ * | a `pattern` with a `\uD800`–`\uDFFF` surrogate escape (issue #274) | 11129 | the offending `pattern` dropped |
+ *
+ * WHAT IS DELIBERATELY NOT TOUCHED.
+ *
+ * - **Internal `$ref` (`#/…`) stays.** Measured: the recursive
+ *   `$defs`/`additionalProperties` schema of `stagehand_extract` — the shape
+ *   issue #253 originally blamed — answers 200 on every model tested, as does
+ *   the host's whole 75-tool catalog sent at once. Only the EXTERNAL form is
+ *   refused. Rewriting internal references would be a large, riskier change
+ *   bought with no measured evidence.
+ * - **The boolean `exclusiveMinimum` rewrite is only made when it is safe.** A
+ *   draft-4 boolean means "minimum is exclusive"; with no sibling bound there is
+ *   nothing to derive, so the key is dropped rather than guessed. Silently
+ *   turning `exclusiveMinimum: true` into `exclusiveMinimum: 0` would INVENT a
+ *   constraint — a wrong schema that the upstream accepts is worse than a
+ *   request that fails loudly.
+ * - **Nothing outside `tools` / `functions` is examined.** `tool_choice`,
+ *   messages, and every other body byte keep their existing treatment; a
+ *   session-title body or a plain conversation cannot be changed by this.
+ *
+ * Order matters only in that this runs AFTER {@link normalizeToolChoice}: a
+ * suppressed `tools` (from `tool_choice: 'none'`) is already gone, and
+ * normalizing an array that is about to be deleted would be wasted work.
+ */
+function normalizeToolSchemas(obj: Record<string, unknown>): void {
+  normalizeToolArray(obj['tools'])
+  // `functions` is the deprecated spelling of the same field; `normalizeToolChoice`
+  // treats the two interchangeably when suppressing, so this must too.
+  normalizeToolArray(obj['functions'])
+}
+
+/** Walk the entries of a `tools` / `functions` array, rewriting each schema. */
+function normalizeToolArray(value: unknown): void {
+  if (!Array.isArray(value)) return
+  for (const entry of value) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
+    const tool = entry as Record<string, unknown>
+    // OpenAI chat-completions spells the schema as `function.parameters`; the
+    // deprecated `functions` entry keeps it at the top level. Both were measured
+    // to take the same rewrites.
+    const fn = tool['function']
+    if (typeof fn === 'object' && fn !== null && !Array.isArray(fn)) {
+      normalizeSchemaNode((fn as Record<string, unknown>)['parameters'])
+    }
+    if (tool['function'] === undefined) normalizeSchemaNode(tool['parameters'])
+  }
+}
+
+/**
+ * Recursively rewrite ONE schema node in place.
+ *
+ * Recursion is required, not decorative: every one of the measured refusals can
+ * appear at any depth (a tuple `items` inside `properties.a.items`, a bad
+ * `required` inside a nested object). The walk is depth-limited because the
+ * input is arbitrary JSON from a third party — a malformed or pathological
+ * document must not be able to hang a request.
+ */
+function normalizeSchemaNode(node: unknown, depth = 0): void {
+  if (typeof node !== 'object' || node === null || Array.isArray(node)) {
+    // A boolean schema (`true` / `false`) is legal draft-2020-12 and was
+    // measured as ACCEPTED, so it is left exactly as it is.
+    return
+  }
+  if (depth > MAX_SCHEMA_DEPTH) return
+  const schema = node as Record<string, unknown>
+
+  // ORDER MATTERS. The draft-4 conversions run FIRST, because several of them
+  // consume values that the type repair below would otherwise delete for having
+  // the "wrong" type: a boolean `exclusiveMinimum` and a tuple `items` are both
+  // legal draft-4 spellings that must be TRANSLATED, not dropped. Running the
+  // repair first turned `items: []` into "no items at all" and silently lost the
+  // tuple tail — caught by the round-trip tests.
+  normalizeItems(schema)
+  normalizeExclusiveBound(schema, 'exclusiveMinimum', 'minimum')
+  normalizeExclusiveBound(schema, 'exclusiveMaximum', 'maximum')
+  normalizeRequired(schema)
+  dropExternalRef(schema)
+  normalizeMetaSchemaTypes(schema)
+  normalizePatternSurrogates(schema)
+
+  for (const key of SCHEMA_CHILD_MAPS) {
+    const child = schema[key]
+    if (typeof child !== 'object' || child === null || Array.isArray(child)) continue
+    for (const nested of Object.values(child as Record<string, unknown>)) normalizeSchemaNode(nested, depth + 1)
+  }
+  for (const key of SCHEMA_CHILD_LISTS) {
+    const list = schema[key]
+    if (!Array.isArray(list)) continue
+    for (const nested of list) normalizeSchemaNode(nested, depth + 1)
+  }
+  // `additionalProperties` / `items` (when an object) / `not` / `contains` take a
+  // single schema, so they are walked directly rather than through a map.
+  for (const key of SCHEMA_CHILD_DEPENDENCIES) {
+    const child = schema[key]
+    if (typeof child !== 'object' || child === null || Array.isArray(child)) continue
+    for (const nested of Object.values(child as Record<string, unknown>)) normalizeSchemaNode(nested, depth + 1)
+  }
+  for (const key of SCHEMA_CHILD_SINGLE) normalizeSchemaNode(schema[key], depth + 1)
+}
+
+/**
+ * Bound the recursion.
+ *
+ * The host's own schemas nest a handful of levels. 64 is far past anything real
+ * and still terminates on a hostile document; the value is a guard against a
+ * hang, not a format rule.
+ */
+const MAX_SCHEMA_DEPTH = 64
+
+/** Keywords whose value is a MAP of schemas (each value walked). */
+const SCHEMA_CHILD_MAPS: readonly string[] = ['properties', 'patternProperties', 'dependentSchemas', '$defs', 'definitions']
+
+/** Keywords whose value is a LIST of schemas (each entry walked). */
+const SCHEMA_CHILD_LISTS: readonly string[] = ['allOf', 'anyOf', 'oneOf', 'prefixItems']
+
+/** Keywords whose value is a SINGLE schema (walked directly). */
+const SCHEMA_CHILD_SINGLE: readonly string[] = ['items', 'additionalItems', 'additionalProperties', 'not', 'contains', 'if', 'then', 'else', 'propertyNames']
+
+/**
+ * Keywords whose value is a MAP whose values may be schemas, where only SOME of
+ * those values are schemas at all (issue #253, second report).
+ *
+ * `dependencies` is draft-4's spelling of two different 2020-12 keywords: an
+ * ARRAY value is `dependentRequired`, an OBJECT value is `dependentSchemas`.
+ * Its object values are therefore descended into like `dependentSchemas`, so a
+ * draft-4 leftover nested inside one is still rewritten.
+ *
+ * Measured raw: `dependencies` itself is ACCEPTED by the upstream, so nothing
+ * here is a refusal fix — it is traversal, so that the rewrites this module owns
+ * reach inside the keyword instead of stopping at it.
+ */
+const SCHEMA_CHILD_DEPENDENCIES: readonly string[] = ['dependencies']
+
+/**
+ * Repair keyword values whose TYPE the upstream will not take (issue #253).
+ *
+ * THE SECOND REPORT ON #253 WAS A DIFFERENT BUG. The first round migrated
+ * draft-4 SPELLINGS (tuple `items`, boolean exclusive bounds, string `required`,
+ * external `$ref`). The reporter then supplied three more draft-4 spellings
+ * (`type` arrays, `dependencies`, `additionalItems`) and a patch — but all three
+ * were measured ACCEPTED, raw, on `deepseek-v4.1-flash`, so migrating them fixes
+ * nothing. What was actually rejected, measured one keyword at a time against a
+ * raw body, is a class of TYPE errors in the definition itself: 36 of them, in
+ * every position. `title: 1`, `minimum: "0"`, `examples: "x"`, `pattern: 123`,
+ * `allOf: {}`, `additionalProperties: "x"`, `uniqueItems: "true"` — each answers
+ * `11129`, and each answers 200 once the value has the type the keyword takes.
+ *
+ * WHY REPAIR RATHER THAN REPORT. The upstream's own sentence names no keyword
+ * and no tool, and the definition often comes from a third-party bundle or MCP
+ * server the user did not write. Dropping the offending value is what keeps the
+ * tool USABLE: every keyword here is an annotation or a constraint, never
+ * structure — no `properties` map, no `required` list, no schema-valued keyword
+ * is touched — so removing a malformed one cannot change which arguments the
+ * tool accepts. It only stops the definition from being refused outright.
+ *
+ * THE ALTERNATIVE WAS CONSIDERED AND REJECTED: dropping the whole TOOL. It is
+ * simpler, but it silently removes a capability the user installed, and the
+ * model then invents calls to a tool that no longer exists.
+ *
+ * Only values that are WRONG are touched. A schema already carrying correct
+ * types leaves this function byte-identical, which keeps the prompt prefix
+ * stable for caching.
+ */
+function normalizeMetaSchemaTypes(schema: Record<string, unknown>): void {
+  // A STRING keyword given a non-string is dropped. `id` is deliberately absent:
+  // measured accepted as a number, and it is not 2020-12's spelling anyway.
+  for (const key of SCHEMA_STRING_KEYWORDS) {
+    const value = schema[key]
+    if (value !== undefined && typeof value !== 'string') delete schema[key]
+  }
+  // A NUMBER keyword given a non-number is dropped. Booleans are excluded too:
+  // `minimum: true` is as wrong as `minimum: "0"`.
+  for (const key of SCHEMA_NUMBER_KEYWORDS) {
+    const value = schema[key]
+    if (value !== undefined && (typeof value !== 'number' || !Number.isFinite(value))) delete schema[key]
+  }
+  // A BOOLEAN keyword given a non-boolean is dropped.
+  for (const key of SCHEMA_BOOLEAN_KEYWORDS) {
+    const value = schema[key]
+    if (value !== undefined && typeof value !== 'boolean') delete schema[key]
+  }
+  // A LIST keyword given a non-array, or an EMPTY array, is dropped.
+  //
+  // The empty case is measured, not defensive: `allOf: []`, `anyOf: []`,
+  // `oneOf: []` and `prefixItems: []` are each refused, while an absent keyword
+  // means exactly what an empty one was trying to say ("no constraint").
+  for (const key of SCHEMA_LIST_KEYWORDS) {
+    const value = schema[key]
+    if (value === undefined) continue
+    if (!Array.isArray(value) || value.length === 0) delete schema[key]
+  }
+  // A list of STRINGS given a non-array is dropped; an empty one is legal
+  // (`required: []` is accepted) so it is left alone.
+  for (const key of SCHEMA_STRING_LIST_KEYWORDS) {
+    const value = schema[key]
+    if (value !== undefined && !Array.isArray(value)) delete schema[key]
+  }
+  // A SCHEMA-valued keyword given something that is neither an object nor a
+  // boolean schema (`true` / `false` are legal 2020-12 and measured accepted)
+  // is dropped. Measured: `not: "x"`, `items: "x"`, `additionalProperties: "x"`
+  // and the other six all answer 11129 as sent.
+  for (const key of SCHEMA_CHILD_SINGLE) {
+    const value = schema[key]
+    if (value === undefined) continue
+    if (typeof value === 'boolean') continue
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) delete schema[key]
+  }
+  // `type` is the one keyword repaired rather than dropped. An unknown or
+  // malformed entry is removed from the union; a union left with a single member
+  // becomes that member, because `type: ["string"]` is accepted but needlessly
+  // odd; a union left with none goes, which leaves the unconstrained schema the
+  // same way an absent `type` would.
+  normalizeTypeKeyword(schema)
+}
+
+/**
+ * Drop a `pattern` whose regex contains a UTF-16 SURROGATE escape (issue #274).
+ *
+ * THE REPORT. A user enabled the REA MCP server and every message answered
+ * `400 / 11129` on `deepseek-v4.1-flash`; turning the server off made the same
+ * sentence pass. The reporter pasted all 260 tool schemas — and, as with the
+ * second #253 report, their value was the METHOD: the definitions were clean of
+ * every rewrite this module already owns (fed through `prepareChatBody`, all 260
+ * came out BYTE-IDENTICAL), so the refusal had to be a shape nobody had looked
+ * for. The one construct no other tool shared was a regex escape for the
+ * surrogate code-unit range:
+ *
+ *   "allOf": [{ "pattern": "^[^\\uD800-\\uDFFF]*$" }]
+ *
+ * MEASURED, one body at a time on the real CN gateway, `deepseek-v4.1-flash`:
+ *
+ *   - the two tools carrying that escape (`close_binary`, `binary_session`)
+ *     answer 11129 alone; the other three exposed tools answer 200;
+ *   - removing ONLY that `allOf` member makes the tool pass (removing the NUL
+ *     and slash members instead does not) — it is this escape, not `allOf`
+ *     or the regex class around it;
+ *   - the boundary is exact: `\uD7FF` and `\uE000` answer 200, every escape in
+ *     `\uD800`–`\uDFFF` answers 11129 (upper/lower/mixed hex digits alike);
+ *   - the rejection is SPECIFIC TO `pattern`: the same literal in `description`,
+ *     `title`, `const`, `enum`, `default` and `format` all answer 200;
+ *   - other escapes are fine — `\u0000`–`\uFFFF`, `\x00`, `\d`, an ASCII hex
+ *     range, even a literal emoji (a real surrogate pair in the JSON) all pass.
+ *     It is specifically the `\uXXXX` SPELLING of a surrogate code unit that
+ *     the upstream's schema parser cannot take.
+ *
+ * WHY DROP THE PATTERN, NOT THE TOOL OR THE ESCAPE. The pattern is an ANNOTATION
+ * constraint — REA used it to reject lone surrogates in a filesystem path. The
+ * MCP server still validates complete canonical inputs on its side, so removing
+ * the display copy cannot let an invalid path through. Rewriting `\uD800` into
+ * an equivalent character class would be a guess about the upstream parser the
+ * evidence does not support; dropping one member's constraint keeps the tool
+ * callable and matches the "repair, never silently remove a capability" rule
+ * from {@link normalizeMetaSchemaTypes}. The member left `{}` is harmless:
+ * `allOf: [{}]` was measured at 200, and an `allOf` emptied entirely is already
+ * dropped by `normalizeMetaSchemaTypes` (an absent constraint means what an
+ * empty one says). So the drop is all that is needed — no pruning pass, no
+ * change to the schema's structure.
+ *
+ * A correct schema — no surrogate escape — leaves this function byte-identical,
+ * so the prompt prefix stays stable for caching.
+ */
+function normalizePatternSurrogates(schema: Record<string, unknown>): void {
+  const pattern = schema['pattern']
+  if (typeof pattern !== 'string' || !SURROGATE_ESCAPE_RE.test(pattern)) return
+  delete schema['pattern']
+}
+
+/**
+ * A `\u` escape whose four hex digits name a UTF-16 surrogate code unit
+ * (D800–DFFF). Case-insensitive on the hex digits: `\ud800` and `\uDaFf` are
+ * refused just like the uppercase spelling (measured).
+ */
+const SURROGATE_ESCAPE_RE = /\\u[dD][89aAbBfF][0-9a-fA-F]{2}/u
+
+/**
+ * Repair `type`, keeping every member the upstream would have taken (issue #253).
+ *
+ * Measured: `type: ["string","null"]` is ACCEPTED as sent, and so is
+ * `dependencies`; only an unknown member (`type: "thing"`) or an empty array is
+ * refused. So this keeps valid members instead of rewriting the array into
+ * `oneOf`, which would be a much larger change to a schema the upstream already
+ * understands.
+ */
+function normalizeTypeKeyword(schema: Record<string, unknown>): void {
+  const type = schema['type']
+  if (type === undefined) return
+  const valid = (entry: unknown): entry is string => typeof entry === 'string' && JSON_SCHEMA_TYPES.has(entry)
+  if (typeof type === 'string') {
+    if (!valid(type)) delete schema['type']
+    return
+  }
+  if (!Array.isArray(type)) {
+    delete schema['type']
+    return
+  }
+  const kept = type.filter(valid)
+  if (kept.length === 0) {
+    // Measured: `type: []` is refused, and an absent `type` means the same
+    // unconstrained thing, so the keyword goes rather than becoming empty.
+    delete schema['type']
+    return
+  }
+  if (kept.length === type.length) return
+  schema['type'] = kept.length === 1 ? kept[0] : kept
+}
+
+/** The `type` values JSON Schema defines. */
+const JSON_SCHEMA_TYPES = new Set(['array', 'boolean', 'integer', 'null', 'number', 'object', 'string'])
+
+/** Keywords whose value must be a string. */
+const SCHEMA_STRING_KEYWORDS: readonly string[] = ['title', 'description', 'pattern', 'format', '$comment', 'contentMediaType', 'contentEncoding', '$id', '$schema', '$anchor', '$dynamicAnchor', '$dynamicRef']
+
+/** Keywords whose value must be a number. */
+const SCHEMA_NUMBER_KEYWORDS: readonly string[] = ['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf', 'minLength', 'maxLength', 'minItems', 'maxItems', 'minProperties', 'maxProperties', 'minContains', 'maxContains']
+
+/** Keywords whose value must be a boolean. */
+const SCHEMA_BOOLEAN_KEYWORDS: readonly string[] = ['uniqueItems', 'readOnly', 'writeOnly', 'deprecated']
+
+/**
+ * Keywords whose value must be a NON-EMPTY array of schemas.
+ *
+ * Measured: an empty `allOf` / `anyOf` / `oneOf` / `prefixItems` is refused
+ * (`11129`), while an empty `required` / `enum` / `examples` is ACCEPTED. Only
+ * these four are repaired, so a legal empty `required: []` keeps its bytes —
+ * which also keeps 5.24.2's "empty required string becomes `[]`" behaviour
+ * intact instead of turning it into an absent keyword.
+ */
+const SCHEMA_LIST_KEYWORDS: readonly string[] = ['allOf', 'anyOf', 'oneOf', 'prefixItems']
+
+/**
+ * Keywords whose value must be an array, where an EMPTY array is legal.
+ *
+ * `enum` and `examples` are accepted empty and NOT accepted as a scalar;
+ * `required` is accepted empty. Split from {@link SCHEMA_LIST_KEYWORDS} because
+ * that one also drops empties, which is wrong for these.
+ */
+const SCHEMA_STRING_LIST_KEYWORDS: readonly string[] = ['required', 'enum', 'examples']
+
+/**
+ * Convert draft-4's tuple `items` into the 2020-12 spelling.
+ *
+ * A tuple `items` is a LIST; the modern spec splits it into `prefixItems` (the
+ * per-position schemas, same order) plus `items` (the schema for everything
+ * past the end). An explicit additionalItems boolean or schema remains the
+ * tail constraint, including an empty tuple. An unspecified tail remains open.
+ *
+ * Measured: `prefixItems` + `items: {}` answers 200 on `deepseek-v4.1-flash`,
+ * `deepseek-v4-pro`, `glm-5.3`, `kimi-k3.1-pro` and `mimo-v2.6-pro` — the five
+ * strictest models in the catalog — and on every model that accepted the tuple
+ * form already.
+ */
+function normalizeItems(schema: Record<string, unknown>): void {
+  const items = schema['items']
+  // Outside a tuple, additionalItems keeps its existing accepted spelling.
+  if (!Array.isArray(items)) return
+  if (items.length === 0) {
+    // An empty tuple has no positional schemas, and the upstream refuses an
+    // empty `prefixItems` array — so an empty ARRAY here must never be carried
+    // across. A caller-supplied NON-empty `prefixItems` is a different thing:
+    // that is a real positional declaration which this branch has no business
+    // deleting. Measured: `items: []` alongside a non-empty `prefixItems` is
+    // refused as sent, while the same `prefixItems` with the empty tuple dropped
+    // answers 200 — so the tuple goes and the caller's list stays.
+    const userPrefix = schema['prefixItems']
+    if (Array.isArray(userPrefix) && userPrefix.length > 0) schema['prefixItems'] = userPrefix
+    else delete schema['prefixItems']
+  } else if (schema['prefixItems'] === undefined) {
+    // A caller-supplied prefixItems remains the positional source.
+    schema['prefixItems'] = items
+  }
+  const tail = schema['additionalItems']
+  schema['items'] = typeof tail === 'boolean'
+    || (typeof tail === 'object' && tail !== null && !Array.isArray(tail)) ? tail : {}
+  delete schema['additionalItems']
+}
+
+/**
+ * Rewrite a draft-4 BOOLEAN exclusive bound into the numeric form.
+ *
+ * Draft-4: `{minimum: 0, exclusiveMinimum: true}` means "greater than 0".
+ * 2020-12: `{exclusiveMinimum: 0}` means the same. The value is therefore
+ * DERIVED from the sibling bound — and when that sibling is absent or not a
+ * finite number there is nothing to derive, so the key is dropped.
+ *
+ * Dropping is the safe direction: it WEAKENS a constraint the upstream already
+ * could not read, and every request that fails today fails on the shape, not on
+ * the constraint. Inventing `0` would attach a bound the caller never wrote.
+ */
+function normalizeExclusiveBound(
+  schema: Record<string, unknown>,
+  exclusiveKey: 'exclusiveMinimum' | 'exclusiveMaximum',
+  boundKey: 'minimum' | 'maximum',
+): void {
+  if (schema[exclusiveKey] !== true) {
+    // `false` is equally unreadable and equally empty of meaning (draft-4 used
+    // it to say "inclusive", which is already the default) — drop it too.
+    if (schema[exclusiveKey] === false) delete schema[exclusiveKey]
+    return
+  }
+  const bound = schema[boundKey]
+  if (typeof bound === 'number' && Number.isFinite(bound)) {
+    schema[exclusiveKey] = bound
+    delete schema[boundKey]
+    return
+  }
+  delete schema[exclusiveKey]
+}
+
+/**
+ * Force `required` into the de-duplicated string array the upstream accepts.
+ *
+ * A non-array `required` is not JSON Schema at all, so there is no "faithful"
+ * conversion for it: a string is read as one property name, and anything else
+ * (a number, `null`) carries no names and is dropped. Duplicates are removed
+ * because the upstream refuses them (measured) and they never meant anything:
+ * `required` is a set.
+ */
+function normalizeRequired(schema: Record<string, unknown>): void {
+  const required = schema['required']
+  if (required === undefined) return
+  if (typeof required === 'string') {
+    // An empty string names no property; keeping `['']` would ask the upstream
+    // to require a property with an empty name.
+    schema['required'] = required === '' ? [] : [required]
+    return
+  }
+  if (!Array.isArray(required)) {
+    delete schema['required']
+    return
+  }
+  const names: string[] = []
+  for (const entry of required) {
+    if (typeof entry !== 'string' || names.includes(entry)) continue
+    names.push(entry)
+  }
+  // Only replace when something actually changed, so a body that was already
+  // correct keeps its exact bytes (and therefore its prefix cache).
+  if (names.length === required.length) return
+  schema['required'] = names
+}
+
+/**
+ * Remove an EXTERNAL `$ref`, which the upstream refuses, while leaving internal
+ * ones alone.
+ *
+ * `#/…` is a reference into the same document and is accepted (measured on the
+ * recursive `$defs` shape of `stagehand_extract`, and on the host's whole
+ * catalog). Anything with a URI part is not resolvable by the upstream at all,
+ * so the pointer is deleted in place: the object degrades to "any value", which
+ * accepts more than the original said rather than rejecting a valid call.
+ *
+ * A sibling `description` / `title` / `default` is kept — deleting the whole
+ * object would throw away author documentation along with the reference.
+ */
+function dropExternalRef(schema: Record<string, unknown>): void {
+  const ref = schema['$ref']
+  if (typeof ref !== 'string' || ref === '') return
+  // A leading `#` is a same-document pointer. Everything else — absolute URLs,
+  // protocol-relative `//host/…`, and anything the upstream would have to
+  // resolve elsewhere — is an external reference.
+  if (ref.startsWith('#')) return
+  delete schema['$ref']
+}
+
+/**
  * What a PREPARED request body declares, as the input to DSML recovery.
  *
  * This exists so the recovery path can answer the one question its gates turn
@@ -3714,15 +5260,23 @@ interface Envelope {
 }
 
 /**
- * Gateway (openresty/APISIX) rejection of a token it no longer accepts.
+ * Gateway (openresty/APISIX) edge rejection, detected from its HTML error page.
  *
- * The business APIs answer JSON; an edge rejection answers an HTML error page
- * instead. A 401 that is not JSON therefore means the credential was refused
- * before routing — almost always a revoked/expired token rather than a bug in
- * the request. Detected from the body so a proxy's own error page (which would
- * also be HTML) is still described accurately.
+ * The business APIs answer JSON; the gateway answers an HTML error page before
+ * the request is routed. WHAT that rejection means is NOT decidable from the
+ * body alone — issue #305 measured the same APISIX 401 on a chat probe while
+ * the SAME token answered 200 on `/v2/plugin/account` and billing, so the gate
+ * refused that ROUTE, not the token. (An earlier comment here claimed such a
+ * page was "almost always a revoked/expired token"; #305 disproved it.) The
+ * only conclusive revocation signal is a business JSON body carrying
+ * `12153`/`Offline user session not found`, or a 401/403 on the REFRESH hop.
+ *
+ * Kept as a body-shape test so a caller can tell "the gateway refused at the
+ * edge" from "the business API refused the credential" — but callers MUST NOT
+ * turn the former into a permanent credential rejection on body shape alone.
+ * Exported for `outcomeOfFailure` (`src/probe.ts`), which needs the same split.
  */
-function isGatewayAuthRejection(status: number, text: string): boolean {
+export function isGatewayAuthRejection(status: number, text: string): boolean {
   if (status !== 401 && status !== 403) return false
   const lower = text.toLowerCase()
   return lower.includes('openresty') || lower.includes('apisix') || lower.includes('authorization required')
@@ -3747,17 +5301,90 @@ export class WorkBuddyCredentialRejectedError extends Error {
   readonly code = CREDENTIAL_REJECTED_CODE
   /** HTTP status the upstream answered with (401 or 403). */
   readonly status: number
+  /**
+   * Where the credential that got refused came from (issue #316).
+   *
+   * Deliberately NOT the token. A reporter spent a long session unable to
+   * answer "which of my six auth files did this request use", because the error
+   * said only that a token was rejected; the same account can have several auth
+   * files on disk with different `domain`/`expiresAtMs`, and the one the plugin
+   * picked may not be the one the user was looking at. These four fields are
+   * what tell those files apart.
+   */
+  readonly provenance: WorkBuddyCredentialProvenance | undefined
 
-  constructor(status: number) {
+  constructor(status: number, provenance?: WorkBuddyCredentialProvenance) {
+    // THE CAUSE IS NOT WRITTEN IN ANY MORE. The old text asserted "most likely
+    // a stale credential file", and issue #316 measured a case where that was
+    // false: the token worked when used directly, and the refusal tracked a
+    // DESKTOP-SIDE sign-in switch. Telling a user to sign in again when the
+    // sign-in is fine points them at a fix that cannot work — the same mistake
+    // `account-pool-run.ts` records for `credential-rejected`. What is known is
+    // the status and where the credential came from; the advice is offered as
+    // one possibility among others.
     super(
       `workbuddy: the signed-in credential was rejected by the upstream gateway (http ${status}).`
-      + ' The stored token is no longer accepted — most likely a stale credential file from an earlier'
-      + ' sign-in was selected. Re-sign in to the WorkBuddy desktop app, then pick that account in the'
-      + ' plugin card. Run `dsh-connect-workbuddy doctor` to list every discovered credential.',
+      + (provenance === undefined ? '' : ` Credential used: ${describeProvenance(provenance)}.`)
+      + ' Causes include an expired or revoked sign-in, and a credential file that is no longer the'
+      + ' one the desktop app is using. Re-sign in to the WorkBuddy desktop app, then pick that'
+      + ' account in the plugin card; `dsh-connect-workbuddy doctor` lists every discovered'
+      + ' credential together with its file, domain and expiry.',
     )
     this.name = 'WorkBuddyCredentialRejectedError'
     this.status = status
+    this.provenance = provenance
   }
+}
+
+/** What identifies a credential WITHOUT exposing the token (issue #316). */
+export interface WorkBuddyCredentialProvenance {
+  /** Which auth file the credential was read from. */
+  filePath?: string
+  domain?: string
+  expiresAtMs?: number
+  /** Which source recorded it (`dsh`, `desktop`, …). */
+  source?: string
+}
+
+/**
+ * Build the provenance of a credential for an error message.
+ *
+ * One line, no token, no refresh token, no uid in full: a `uid`/`uin` is a
+ * phone number on the CN side and belongs in no error string a user pastes into
+ * a public issue. The FILE NAME is the thing that identifies which of several
+ * copies was used, which is the question #316 could not answer.
+ */
+export function provenanceOf(credential: {
+  filePath?: string
+  domain?: string
+  expiresAtMs?: number
+  source?: string
+}): WorkBuddyCredentialProvenance {
+  return {
+    ...credential.filePath === undefined ? {} : { filePath: credential.filePath },
+    ...credential.domain === undefined ? {} : { domain: credential.domain },
+    ...credential.expiresAtMs === undefined ? {} : { expiresAtMs: credential.expiresAtMs },
+    ...credential.source === undefined ? {} : { source: credential.source },
+  }
+}
+
+/**
+ * `file <path> (domain …, expires …, source …)` — the one-line form used both in
+ * the credential-rejected message and in the chat failure text (issue #316).
+ *
+ * Exported so the two surfaces cannot describe the same credential differently.
+ */
+export function describeProvenance(provenance: WorkBuddyCredentialProvenance): string {
+  const parts: string[] = []
+  if (provenance.domain !== undefined && provenance.domain !== '') parts.push(`domain ${provenance.domain}`)
+  if (provenance.expiresAtMs !== undefined) {
+    parts.push(`expires ${new Date(provenance.expiresAtMs).toISOString()}`)
+  }
+  if (provenance.source !== undefined && provenance.source !== '') parts.push(`source ${provenance.source}`)
+  const where = provenance.filePath === undefined || provenance.filePath === ''
+    ? 'an unknown file'
+    : `file ${provenance.filePath}`
+  return parts.length === 0 ? where : `${where} (${parts.join(', ')})`
 }
 
 /** Whether an error reports that the upstream refused the credential itself. */
@@ -3767,14 +5394,32 @@ export function isCredentialRejectedError(value: unknown): value is WorkBuddyCre
     && (value as { code?: unknown }).code === CREDENTIAL_REJECTED_CODE
 }
 
-async function readEnvelope(response: Response): Promise<Envelope> {
+async function readEnvelope(
+  response: Response,
+  provenance?: WorkBuddyCredentialProvenance,
+): Promise<Envelope> {
   const text = await response.text()
   let parsed: unknown
   try {
     parsed = JSON.parse(text)
   } catch {
     if (isGatewayAuthRejection(response.status, text)) {
-      throw new WorkBuddyCredentialRejectedError(response.status)
+      // #366: a bare APISIX/openresty HTML 401 is NOT proof the credential was
+      // revoked — #305 measured the same page on a token that answered 200 on
+      // other routes, and the reporter measured an ANONYMOUS request getting
+      // the byte-identical page. Filing it as WorkBuddyCredentialRejectedError
+      // benched the account permanently on the JSON routes (credits/check-in)
+      // while the chat probe filed the very same page as a transient
+      // `gateway_auth` failure. Carry the raw body through WorkBuddyUpstreamError
+      // so `outcomeOfFailure` classifies it identically on EVERY route. A real
+      // revocation is a business JSON `12153` on the REFRESH hop — never HTML.
+      throw new WorkBuddyUpstreamError(
+        response.status,
+        text,
+        `workbuddy upstream gateway auth rejection (http ${response.status}): refused at the edge before the business API;`
+        + ' this page carries no account or parameter verdict and must not be read as a credential revocation.',
+        provenance,
+      )
     }
     throw new Error(`workbuddy upstream returned non-JSON (http ${response.status}): ${text.slice(0, 160)}`)
   }
@@ -3813,6 +5458,88 @@ function parseEnterpriseInstant(value: string): number | undefined {
 }
 
 /**
+ * An upstream failure that carries the upstream's OWN words.
+ *
+ * The summary an error message carries is truncated to 160 characters, which
+ * is right for a log line and wrong for the one caller that needs the whole
+ * sentence: the upstream states its recovery time in prose, and that sentence
+ * must reach the card intact (see {@link WorkBuddyCatalogDegradation}).
+ *
+ * So the full body travels beside the summary rather than inside it.
+ */
+export class WorkBuddyUpstreamError extends Error {
+  /** HTTP status the upstream answered with. */
+  readonly status: number
+  /** The upstream's own words, untruncated. */
+  readonly body: string
+  /**
+   * Which credential the request used (issue #316).
+   *
+   * Carried on this class too, not only on the credential-rejected one: a
+   * GATEWAY edge refusal reaches the user through this path (kind
+   * `gateway_auth`), and the reporter who needed the provenance got a plain
+   * `client` error instead — the diagnostic existed but only on a class that
+   * path never constructs.
+   */
+  readonly provenance: WorkBuddyCredentialProvenance | undefined
+
+  constructor(
+    status: number,
+    body: string,
+    summary: string,
+    provenance?: WorkBuddyCredentialProvenance,
+  ) {
+    super(summary)
+    this.name = 'WorkBuddyUpstreamError'
+    this.status = status
+    this.body = body
+    this.provenance = provenance
+  }
+}
+
+/**
+ * The upstream's own words for a failed read, or the error's message when the
+ * failure was not an upstream answer (a transport error, a roster that
+ * resolved to nothing).
+ *
+ * The fallback reader needs the raw body for the recovery sentence; the log
+ * line needs the summary. Both come from here, so the two can never disagree
+ * about which failure this was.
+ */
+export function upstreamBodyOf(error: unknown): string {
+  if (error instanceof WorkBuddyUpstreamError) return error.body
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Describe a `fetch` rejection for the transport-failure message (issue #340).
+ *
+ * Node's `fetch` throws the SAME `TypeError: fetch failed` for every network
+ * failure — DNS, connection refused, reset, proxy cut — and keeps the real
+ * reason (`ENOTFOUND` / `ECONNREFUSED` / `ECONNRESET` / …) in `error.cause`.
+ * `String(error)` alone therefore made all four indistinguishable in the card,
+ * the pool record, and the issue report. Append ONLY the short cause code:
+ * the card's reason line has a 72-char limit, so a full cause message would be
+ * truncated and read worse than no detail at all.
+ *
+ * Only one cause level is read: fetch's cause is the Node socket/DNS error;
+ * below that is the system errno. A cause without a `code` degrades to its
+ * constructor name (still more information than the bare `fetch failed`).
+ * The appended `[CODE]` comes AFTER `fetch failed`, so #337's
+ * `/transport error:.*fetch failed/iu` discrimination still matches.
+ */
+export function describeFetchError(error: unknown): string {
+  const text = String(error)
+  const cause = error instanceof Error ? (error as { cause?: unknown }).cause : undefined
+  const code = cause instanceof Error
+    ? (cause as NodeJS.ErrnoException).code
+    : undefined
+  if (typeof code === 'string' && code !== '') return `${text} [${code}]`
+  const name = cause instanceof Error ? cause.constructor.name : undefined
+  return name === undefined || name === 'Error' ? text : `${text} [${name}]`
+}
+
+/**
  * Fail an envelope whose business code is non-zero, classified like HTTP errors.
  *
  * A JSON body on a 401/403 is still a credential refusal: the edge answered in
@@ -3830,10 +5557,19 @@ function parseEnterpriseInstant(value: string): number | undefined {
  * written to read: the code, and the same `msg` wording it saw before. Strictly
  * more information than the text-only call, never less.
  */
-function envelopeError(status: number, envelope: Envelope): Error {
-  if (status === 401 || status === 403) return new WorkBuddyCredentialRejectedError(status)
+function envelopeError(
+  status: number,
+  envelope: Envelope,
+  provenance?: WorkBuddyCredentialProvenance,
+): Error {
+  if (status === 401 || status === 403) return new WorkBuddyCredentialRejectedError(status, provenance)
   const kind = classifyUpstreamError(status, `{"code":${envelope.code},"msg":${JSON.stringify(envelope.msg)}}`)
-  return new Error(`workbuddy upstream ${kind} (http ${status}): ${envelope.msg.slice(0, 160)}`)
+  return new WorkBuddyUpstreamError(
+    status,
+    envelope.msg,
+    `workbuddy upstream ${kind} (http ${status}): ${envelope.msg.slice(0, 160)}`,
+    provenance,
+  )
 }
 
 /**
@@ -3953,6 +5689,69 @@ export function parseUpstreamModel(value: unknown): WorkBuddyUpstreamModel | und
     ...descriptionEn === undefined ? {} : { descriptionEn },
     ...supportsToolCall === undefined ? {} : { supportsToolCall },
   }
+}
+
+/**
+ * Which document a model directory was read from.
+ *
+ * THE THREE SOURCES, and why a reader needs to name them.
+ *
+ * - `app`: the `/v3/config` product document read as the APP's identity. Both
+ *   regions read it; the CN region reads nothing else.
+ * - `cli`: the SAME document read as the CLI channel's identity. The
+ *   international region reads both, because neither document is a superset of
+ *   the other (see {@link mergeModelRosters}).
+ * - `legacy`: the CN region's legacy catalog path, the fallback for a gateway
+ *   that stops serving the modern document.
+ *
+ * A reader that fell back from one to another is answering with a PARTIAL
+ * directory, and the user has to be told which part is missing — see
+ * {@link WorkBuddyCatalogDegradation}.
+ */
+export type WorkBuddyCatalogSource = 'app' | 'cli' | 'legacy'
+
+/**
+ * A model directory that came from a FALLBACK document.
+ *
+ * ISSUE #288. The international region reads `/v3/config` twice, as the CLI
+ * channel and as the app channel, and the two documents publish DIFFERENT
+ * rosters: the CLI one carries `fast-model` / `balanced-model` /
+ * `primary-model` / `deepseek-v4.1-flash` / `hy4-preview` / `gpt-5.5` /
+ * `gpt-5.4` / `glm-5.2`, the app one carries `max-model` / `hy4free` /
+ * `hy4std` (measured on a real account 2026-11-06).
+ *
+ * So when one read fails — a rate limit (`soft_rate` / `quota_exceeded`), a
+ * transport error — the fallback to the OTHER document is a downgrade, not a
+ * convenience: every row the refused document published is missing from the
+ * answer. The fallback used to be reported only in the log, and the roster it
+ * produced was then filtered by the user's selection — so a rate limit could
+ * collapse the model picker down to the handful of rows the surviving document
+ * happened to carry, with nothing on screen saying why.
+ *
+ * `body` is the upstream's OWN words (untruncated), because the upstream states
+ * its recovery time in prose — 「将在 2026-09-30 02:30:30 UTC+8 重置」 — and that
+ * sentence is the one thing worth showing the user.
+ */
+export interface WorkBuddyCatalogDegradation {
+  /** The document that was NOT read. */
+  readonly missing: WorkBuddyCatalogSource
+  /** The document the answer came from instead. */
+  readonly used: WorkBuddyCatalogSource
+  /** The upstream's own words, untruncated. */
+  readonly body: string
+}
+
+/**
+ * One model-directory read: the roster, and whether it is the whole truth.
+ *
+ * `degraded` absent means the read was COMPLETE — every document the region
+ * reads answered, so the roster is the upstream's current offer. Present means
+ * one document was refused and the answer came from the other, so the roster is
+ * missing rows the upstream does publish.
+ */
+export interface WorkBuddyCatalogRead {
+  readonly models: readonly WorkBuddyUpstreamModel[]
+  readonly degraded?: WorkBuddyCatalogDegradation
 }
 
 /**
@@ -4300,6 +6099,13 @@ export class WorkBuddyUpstreamClient {
     credential: WorkBuddyCredential,
     bodyJson: string,
     signal?: AbortSignal,
+    /**
+     * Route B (opt-in): the loopback-only session id the shim read from the
+     * adapter-stamped affinity header, ALREADY mapped to a v4-shaped digest by
+     * the caller. When present it takes precedence over the route-A prefix key.
+     * Purely additive: existing three-argument callers are byte-identical.
+     */
+    sessionConversationId?: string,
   ): Promise<WorkBuddyChatResult> {
     let response: Response
     // Deliberately NO ceiling of our own here, unlike `probeChat`.
@@ -4319,8 +6125,21 @@ export class WorkBuddyUpstreamClient {
       // 身份先算，再判是否已被取消。顺序反过来的话，取消发生在 `await` 期间的
       // 那次请求仍会被发出去（只是带着一个已 abort 的 signal），白打一次上游、
       // 白起一个 SDK 子进程——而调用方早已挂断。
+      const identity = await this.wireIdentity(credential)
+      // 请求前缀亲和键（路线 A，5.24.15 起默认开）：从请求体不变前缀派生一个
+      // v4 形状的 X-Conversation-ID；该值是前缀亲和键，不是宿主会话标识，也不对
+      // 上游内部机制作断言（见 docs/STABLE-KEY-SEMANTICS.md）。设为 false 时派生
+      // 函数不运行，chatHeaders 收到 undefined，回到每请求现生成的原形状。
+      // 路线 B（默认关）：调用方（shim）传入已做过域隔离摘要的会话亲和键时
+      // 优先采用，路线 A 的派生不再运行；两路都关或 B 值缺席时行为与从前
+      // 完全一致（见 docs/ROUTE-B-SESSION-ID.md）。
+      const stableId = sessionConversationId !== undefined && sessionConversationId !== ''
+        ? sessionConversationId
+        : identity.stableConversationId === true
+          ? deriveStableConversationId(bodyJson)
+          : undefined
       const headers = {
-        ...chatHeaders(credential, await this.wireIdentity(credential)),
+        ...chatHeaders(credential, identity, stableId),
         'Authorization': `Bearer ${credential.accessToken}`,
       }
       if (signal?.aborted === true) {
@@ -4333,7 +6152,7 @@ export class WorkBuddyUpstreamClient {
         ...signal === undefined ? {} : { signal },
       })
     } catch (error: unknown) {
-      return { ok: false, status: 0, kind: 'server', message: `transport error: ${String(error)}` }
+      return { ok: false, status: 0, kind: 'server', message: `transport error: ${describeFetchError(error)}` }
     }
     if (response.ok) return { ok: true, response }
     const text = (await response.text()).slice(0, ERROR_BODY_LIMIT)
@@ -4357,6 +6176,7 @@ export class WorkBuddyUpstreamClient {
       kind,
       message: text,
       detail: parseUpstreamErrorDetail(text),
+      provenance: provenanceOf(credential),
     }
   }
 
@@ -4421,7 +6241,7 @@ export class WorkBuddyUpstreamClient {
     } catch (error: unknown) {
       // status 0 is the transport-failure convention the shim already maps to
       // its `server` class; reusing it keeps one meaning for one number.
-      return { ok: false, status: 0, retryAfter: null, body: `transport error: ${String(error)}` }
+      return { ok: false, status: 0, retryAfter: null, body: `transport error: ${describeFetchError(error)}` }
     } finally {
       clearTimeout(timer)
     }
@@ -4438,8 +6258,8 @@ export class WorkBuddyUpstreamClient {
       headers: refreshHeaders(credential),
       signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
     })
-    const envelope = await readEnvelope(response)
-    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope)
+    const envelope = await readEnvelope(response, provenanceOf(credential))
+    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope, provenanceOf(credential))
     const data = typeof envelope.data === 'object' && envelope.data !== null
       ? envelope.data as Record<string, unknown>
       : {}
@@ -4479,12 +6299,20 @@ export class WorkBuddyUpstreamClient {
    * document still publishes stays in the roster, so reading the directory
    * never withdraws a model the user is running (issue #32's failure mode,
    * one step upstream of it).
+   *
+   * THE ANSWER IS A {@link WorkBuddyCatalogRead}, not a bare roster, because a
+   * FALLBACK read is a partial answer and the caller has to be able to tell
+   * (issue #288). The international region reads two documents that publish
+   * different rosters, so "the CLI read was refused and the app document
+   * answered" is a downgrade the user must be told about — and a roster that
+   * silently lost the CLI-only rows would otherwise look like the user's own
+   * selection had shrunk.
    */
   async fetchModels(
     credential: WorkBuddyCredential,
     signal?: AbortSignal,
     keepModelIds: readonly string[] = [],
-  ): Promise<readonly WorkBuddyUpstreamModel[]> {
+  ): Promise<WorkBuddyCatalogRead> {
     const timeout = signal ?? AbortSignal.timeout(JSON_TIMEOUT_MS)
     const global = regionOf(credential.domain) === 'global'
     if (global) {
@@ -4504,13 +6332,15 @@ export class WorkBuddyUpstreamClient {
           headers: {
             'Authorization': `Bearer ${credential.accessToken}`,
             'Accept': 'application/json',
-            ...credential.uid === '' ? {} : { 'X-User-Id': credential.uid },
-            ...credential.domain === '' ? {} : { 'X-Domain': credential.domain },
-            // 这一处**刻意不统一**。`/v3/config` 不是"客户端在替用户做事"，而是
-            // 读一份产品配置：它的字节是逐条实测过的（UA 选通道，
-            // 其余头固定），而 P0.5 的收益是在 chat 上量的。给一次元数据读加上
-            // 归属头，只会多几个能被比对的落点，换不来任何东西——与
-            // `fetchModelBusy` 同一条规则。
+            // 账号身份头（不是归属头，见下）：`/v3/config` 按账号作答，少了它
+            // 企业账号会被答成个人名册。见 `catalogIdentityHeaders`。
+            ...catalogIdentityHeaders(credential),
+            // 这一处**刻意不加的是归属头**（`X-Device-Token` 那一类）。`/v3/config`
+            // 不是"客户端在替用户做事"，而是读一份产品配置：它的字节是逐条实测过的
+            // （UA 选通道，其余头固定），而 P0.5 的收益是在 chat 上量的。给一次元数据读
+            // 加上归属头，只会多几个能被比对的落点，换不来任何东西——与
+            // `fetchModelBusy` 同一条规则。账号身份头不在此列：它改变的是**答什么**，
+            // 不是**谁在问**。
             'X-Product': 'SaaS',
             'X-Requested-With': 'XMLHttpRequest',
             'Connection': 'close',
@@ -4518,8 +6348,8 @@ export class WorkBuddyUpstreamClient {
           },
           signal: timeout,
         })
-        const envelope = await readEnvelope(response)
-        if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope)
+        const envelope = await readEnvelope(response, provenanceOf(credential))
+        if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope, provenanceOf(credential))
         const data = typeof envelope.data === 'object' && envelope.data !== null
           ? envelope.data as Record<string, unknown>
           : {}
@@ -4532,6 +6362,21 @@ export class WorkBuddyUpstreamClient {
        * a complete answer and is returned as-is — reported through
        * `onFallback` rather than swallowed, because the desktop-only rows then
        * disappear from the picker and that is worth a log line.
+       *
+       * ⚠️ A FALLBACK IS A DOWNGRADE, AND IT SAYS SO (issue #288). The two
+       * documents publish different rosters, so the answer built from the
+       * surviving one is missing every row the refused one published — the
+       * CLI-only rows (`fast-model`, `balanced-model`, `primary-model`,
+       * `deepseek-v4.1-flash`, `hy4-preview`, …) are exactly what the app
+       * document does not carry. That roster was then filtered by the user's
+       * own selection, so a rate limit could empty the model picker down to
+       * one or two rows, with the profile still holding the full directory and
+       * nothing on screen to explain the difference.
+       *
+       * So the answer now carries WHICH document was refused and what the
+       * upstream said, and the caller keeps the saved directory's rows beside
+       * the surviving ones. The log line stays; it is just no longer the ONLY
+       * place the fact exists.
        */
       let cliRoster: readonly WorkBuddyUpstreamModel[]
       try {
@@ -4541,7 +6386,8 @@ export class WorkBuddyUpstreamClient {
           `global CLI catalog ${GLOBAL_CONFIG_PATH} failed; using the app document only: `
           + (error instanceof Error ? error.message : String(error)),
         )
-        return await readChannel(APP_CHANNEL_UA)
+        const appRoster = await readChannel(APP_CHANNEL_UA)
+        return { models: appRoster, degraded: { missing: 'cli', used: 'app', body: upstreamBodyOf(error) } }
       }
       let appRoster: readonly WorkBuddyUpstreamModel[]
       try {
@@ -4551,9 +6397,9 @@ export class WorkBuddyUpstreamClient {
           `global app catalog ${GLOBAL_CONFIG_PATH} failed; using the CLI document only: `
           + (error instanceof Error ? error.message : String(error)),
         )
-        return cliRoster
+        return { models: cliRoster, degraded: { missing: 'app', used: 'cli', body: upstreamBodyOf(error) } }
       }
-      return mergeModelRosters(cliRoster, appRoster)
+      return { models: mergeModelRosters(cliRoster, appRoster) }
     }
     const readCatalog = async (path: string): Promise<readonly WorkBuddyUpstreamModel[]> => {
       const response = await fetch(`${chatBase(credential, this.cnBaseOf())}${path}`, {
@@ -4563,28 +6409,37 @@ export class WorkBuddyUpstreamClient {
           'Origin': originReferer(credential),
           'Referer': `${originReferer(credential)}/`,
           'User-Agent': PRODUCT_UA,
+          // 企业成员账号不带这套头会被答成个人名册（`cli` 名册缺行）——见
+          // `catalogIdentityHeaders`。回落到旧目录的两次读取同样要带。
+          ...catalogIdentityHeaders(credential),
         },
         signal: timeout,
       })
-      const envelope = await readEnvelope(response)
-      if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope)
+      const envelope = await readEnvelope(response, provenanceOf(credential))
+      if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope, provenanceOf(credential))
       const data = typeof envelope.data === 'object' && envelope.data !== null
         ? envelope.data as Record<string, unknown>
         : {}
       return withPromos(selectCliModels(data['models'], data['agents'], keepModelIds), data)
     }
     try {
-      return await readCatalog(GLOBAL_CONFIG_PATH)
+      return { models: await readCatalog(GLOBAL_CONFIG_PATH) }
     } catch (error: unknown) {
       // Three failures land here, and all three want the fallback: a transport
       // error, a non-zero envelope, and an EMPTY roster — `selectCliModels`
       // throws on the last one, so a `/v3` that stops listing models degrades
       // rather than emptying the region.
+      //
+      // The legacy document is a DIFFERENT roster, so this fallback is a
+      // downgrade too (issue #288): the answer is missing whatever the modern
+      // document published and the legacy one does not. It says so in the
+      // answer, not only in the log line.
       this.onFallback?.(
         `CN model catalog ${GLOBAL_CONFIG_PATH} failed; falling back to ${MODELS_CATALOG_PATH}: `
         + (error instanceof Error ? error.message : String(error)),
       )
-      return await readCatalog(MODELS_CATALOG_PATH)
+      const legacy = await readCatalog(MODELS_CATALOG_PATH)
+      return { models: legacy, degraded: { missing: 'app', used: 'legacy', body: upstreamBodyOf(error) } }
     }
   }
 
@@ -4610,8 +6465,10 @@ export class WorkBuddyUpstreamClient {
         method: 'POST',
         headers: {
           // 元数据读，**保持 5.16.0**：`legacyCommonHeaders` 而不是
-          // `commonHeaders`。理由与 `/v3/config` 同一条（见 `:4147` 的注释）——
-          // 这类调用不替用户做事，加身份头只增加落点、不带来收益。
+          // `commonHeaders`。这类调用不替用户做事，加归属头只增加落点、不带来收益。
+          // 与 `/v3/config` 的分别：那边也必须带**账号身份头**（`catalogIdentityHeaders`），
+          // 因为 `/v3/config` 按账号作答、缺了会答成个人名册（#303）；`MODEL_BUSY_PATH`
+          // 回答的是每个模型的忙闲、不按账号裁剪名册，所以没有同一条例外。
           ...legacyCommonHeaders(credential),
           'Authorization': `Bearer ${credential.accessToken}`,
           'Content-Type': 'application/json',
@@ -4619,8 +6476,8 @@ export class WorkBuddyUpstreamClient {
         body: JSON.stringify({ models: batch }),
         signal: signal ?? AbortSignal.timeout(MODEL_BUSY_TIMEOUT_MS),
       })
-      const envelope = await readEnvelope(response)
-      if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope)
+      const envelope = await readEnvelope(response, provenanceOf(credential))
+      if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope, provenanceOf(credential))
       for (const [id, level] of parseBusyLevels(envelope.data)) levels.set(id, level)
     }
     return levels
@@ -4674,11 +6531,13 @@ export class WorkBuddyUpstreamClient {
           'Origin': originReferer(credential),
           'Referer': `${originReferer(credential)}/`,
           'User-Agent': mediaChannelUA,
+          // 与 `fetchModels` 同一条理由：目录按账号作答，见 `catalogIdentityHeaders`。
+          ...catalogIdentityHeaders(credential),
         },
         signal: signal ?? AbortSignal.timeout(JSON_TIMEOUT_MS),
       })
-      const envelope = await readEnvelope(response)
-      if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope)
+      const envelope = await readEnvelope(response, provenanceOf(credential))
+      if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope, provenanceOf(credential))
       const data = typeof envelope.data === 'object' && envelope.data !== null
         ? envelope.data as Record<string, unknown>
         : {}
@@ -4795,7 +6654,8 @@ export class WorkBuddyUpstreamClient {
    *
    * 端点与请求体照抄官方 CLI 的 `VideoService.submitTask`：`POST /v2/videos/generations`，
    * 请求体由 `buildVideoBody` 拼（prompt / model / seconds / negative_prompt /
-   * watermark:true / 图生视频时的 image_url / extra_parameters）。响应取
+   * watermark:true / 首尾帧模式的 image_url、last_image_url / 参考模式的
+   * reference_images、reference_videos、reference_audios / extra_parameters）。响应取
    * `data.id` 作为 task id 返回，真正的视频要再轮询 `/v2/videos/tasks` 才拿得到。
    *
    * 这是一次**花钱**的请求（与生图一样），所以失败分类交给 {@link describeVideoFailure}：
@@ -4811,13 +6671,18 @@ export class WorkBuddyUpstreamClient {
       readonly negativePrompt?: string | undefined
       readonly image?: string | undefined
       readonly lastImage?: string | undefined
+      readonly referenceImages?: readonly string[] | undefined
+      readonly referenceVideos?: readonly string[] | undefined
+      readonly referenceAudios?: readonly string[] | undefined
       readonly resolution?: string | undefined
       readonly aspectRatio?: string | undefined
       readonly enableAudio?: boolean | undefined
     },
     signal?: AbortSignal,
   ): Promise<WorkBuddyVideoSubmission> {
+    // 与桌面端内置 CLI 同一判据：任何视觉输入（首尾帧、参考图、参考视频）都算图生视频。
     const isImageToVideo = request.image !== undefined || request.lastImage !== undefined
+      || (request.referenceImages?.length ?? 0) > 0 || (request.referenceVideos?.length ?? 0) > 0
     const body = buildVideoBody(
       {
         model: request.model,
@@ -4826,6 +6691,9 @@ export class WorkBuddyUpstreamClient {
         negativePrompt: request.negativePrompt,
         image: request.image,
         lastImage: request.lastImage,
+        referenceImages: request.referenceImages,
+        referenceVideos: request.referenceVideos,
+        referenceAudios: request.referenceAudios,
         resolution: request.resolution,
         aspectRatio: request.aspectRatio,
         enableAudio: request.enableAudio,
@@ -4874,9 +6742,10 @@ export class WorkBuddyUpstreamClient {
     const combined = signal === undefined
       ? ownSignal
       : AbortSignal.any([signal, AbortSignal.timeout(VIDEO_TIMEOUT_MS)])
+    let transientFailures = 0
     for (;;) {
       if (combined.aborted) {
-        throw new WorkBuddyVideoError('workbuddy video: 轮询被取消或超时。', 'POLL_TIMEOUT')
+        throw new WorkBuddyVideoError(`workbuddy video: 轮询被取消或超时（task ${taskId}）。`, 'POLL_TIMEOUT')
       }
       if (Date.now() - startedAt > VIDEO_POLL_TIMEOUT_MS) {
         throw new WorkBuddyVideoError(
@@ -4898,15 +6767,41 @@ export class WorkBuddyUpstreamClient {
           payload = JSON.parse(text) as unknown
         } catch {
           throw new WorkBuddyVideoError(
-            `workbuddy video: 轮询响应不是 JSON（HTTP ${response.status}）: ${text.slice(0, 200)}`,
+            `workbuddy video: 轮询响应不是 JSON（task ${taskId}, HTTP ${response.status}）: ${text.slice(0, 200)}`,
             'UPSTREAM',
           )
         }
       } catch (error: unknown) {
-        // 轮询中的瞬时错误也算"已经花钱"的真实失败（任务已经提交）。
-        if (error instanceof WorkBuddyVideoError) throw error
+        // 调用方取消优先于任何传输错误：不能把用户的 abort 包装成 UPSTREAM
+        // 让工具层误判成账号故障进冷却（issue #369）。
+        if (combined.aborted) {
+          throw new WorkBuddyVideoError(`workbuddy video: 轮询被取消或超时（task ${taskId}）。`, 'POLL_TIMEOUT')
+        }
+        // 轮询中的瞬时错误也算"已经花钱"的真实失败（任务已经提交）——但一次
+        // 网络抖动就丢单、且错误不带 task id 是无法接受的（issue #369）。明确的
+        // 业务拒绝（AUTH / RATE_LIMIT / NO_ROUTE / TASK_FAILED / POLL_TIMEOUT 等）
+        // 不重试；只有传输错误与 5xx / 残缺响应（UPSTREAM）在预算内有限退避重试。
+        const transient = error instanceof WorkBuddyVideoError
+          ? error.code === 'UPSTREAM'
+          : true
+        const backoff = VIDEO_POLL_TRANSIENT_BACKOFF_MS[transientFailures]
+        if (transient && !combined.aborted && backoff !== undefined
+          && Date.now() - startedAt + backoff <= VIDEO_POLL_TIMEOUT_MS) {
+          transientFailures += 1
+          await sleepForPoll(backoff, combined, taskId)
+          continue
+        }
+        if (error instanceof WorkBuddyVideoError) {
+          // 业务拒绝（AUTH/RATE_LIMIT/NO_ROUTE/TASK_FAILED…）不带 task id 时补上，
+          // 让调用方任何失败都能凭 id 查任务（issue #369）。
+          if (error.code === 'UPSTREAM' || error.message.includes(`task ${taskId}`)) throw error
+          throw new WorkBuddyVideoError(
+            `workbuddy video: 轮询失败（task ${taskId}）：${error.message}。任务已提交，可能已扣费。`,
+            error.code,
+          )
+        }
         throw new WorkBuddyVideoError(
-          `workbuddy video: 轮询请求失败：${error instanceof Error ? error.message : String(error)}`,
+          `workbuddy video: 轮询请求失败（task ${taskId}）：${error instanceof Error ? error.message : String(error)}。任务已提交，可能已扣费，请凭 task id 查询。`,
           'UPSTREAM',
         )
       }
@@ -4914,7 +6809,7 @@ export class WorkBuddyUpstreamClient {
       if (result.status === 'completed') {
         if (result.videos.length === 0) {
           throw new WorkBuddyVideoError(
-            'workbuddy video: 任务完成但没有返回任何视频 URL。',
+            `workbuddy video: 任务完成但没有返回任何视频 URL（task ${taskId}）。`,
             'EMPTY_RESULT',
           )
         }
@@ -4935,11 +6830,7 @@ export class WorkBuddyUpstreamClient {
           'TASK_FAILED',
         )
       }
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(resolve, VIDEO_POLL_INTERVAL_MS)
-        const onAbort = (): void => { clearTimeout(timer); reject(new WorkBuddyVideoError('workbuddy video: 轮询被取消。', 'POLL_TIMEOUT')) }
-        combined.addEventListener('abort', onAbort, { once: true })
-      })
+      await sleepForPoll(VIDEO_POLL_INTERVAL_MS, combined, taskId)
     }
   }
 
@@ -4986,8 +6877,8 @@ export class WorkBuddyUpstreamClient {
       body: '{}',
       signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
     })
-    const envelope = await readEnvelope(response)
-    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope)
+    const envelope = await readEnvelope(response, provenanceOf(credential))
+    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope, provenanceOf(credential))
     const data = typeof envelope.data === 'object' && envelope.data !== null
       ? envelope.data as Record<string, unknown>
       : {}
@@ -5055,8 +6946,8 @@ export class WorkBuddyUpstreamClient {
       body: '{}',
       signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
     })
-    const envelope = await readEnvelope(response)
-    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope)
+    const envelope = await readEnvelope(response, provenanceOf(credential))
+    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope, provenanceOf(credential))
     const data = typeof envelope.data === 'object' && envelope.data !== null
       ? envelope.data as Record<string, unknown>
       : {}
@@ -5106,8 +6997,8 @@ export class WorkBuddyUpstreamClient {
       body: '{}',
       signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
     })
-    const envelope = await readEnvelope(response)
-    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope)
+    const envelope = await readEnvelope(response, provenanceOf(credential))
+    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope, provenanceOf(credential))
   }
 
   /** Claim today's check-in reward. The browser route guards this mutation. */
@@ -5118,8 +7009,8 @@ export class WorkBuddyUpstreamClient {
       body: '{}',
       signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
     })
-    const envelope = await readEnvelope(response)
-    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope)
+    const envelope = await readEnvelope(response, provenanceOf(credential))
+    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope, provenanceOf(credential))
     const data = typeof envelope.data === 'object' && envelope.data !== null
       ? envelope.data as Record<string, unknown>
       : {}
@@ -5128,6 +7019,149 @@ export class WorkBuddyUpstreamClient {
       credit: numberField('credit'),
       streakDays: numberField('streak_days'),
       isStreakDay: data['is_streak_day'] === true,
+    }
+  }
+
+  /**
+   * GET one growth-center path, trying `/v2` then the bare form.
+   *
+   * The attachment disagrees with itself on whether growth paths carry `/v2`
+   * (see the endpoint note above). Rather than pin one spelling and be wrong on
+   * half the deployments, a 404 on the first form retries the second. Only a
+   * clean `code: 0` envelope is accepted; a business error is returned as-is.
+   * Returns `undefined` when NEITHER shape answered successfully.
+   */
+  private async readGrowthData(
+    credential: WorkBuddyCredential,
+    barePath: string,
+  ): Promise<Record<string, unknown> | undefined> {
+    const base = billingBase(credential, this.cnBaseOf())
+    for (const path of [`/v2${barePath}`, barePath]) {
+      let response: Response
+      try {
+        response = await fetch(`${base}${path}`, {
+          method: 'GET',
+          headers: billingHeaders(credential, await this.wireIdentity(credential)),
+          signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
+        })
+      } catch {
+        // A transport fault on the first spelling is retried on the second;
+        // both failing simply yields no answer (callers report it honestly).
+        continue
+      }
+      if (!response.ok) {
+        if (response.status === 404) continue
+        return undefined
+      }
+      let envelope: Envelope
+      try {
+        envelope = await readEnvelope(response)
+      } catch {
+        return undefined
+      }
+      if (envelope.code !== 0) return undefined
+      return typeof envelope.data === 'object' && envelope.data !== null
+        ? envelope.data as Record<string, unknown>
+        : {}
+    }
+    return undefined
+  }
+
+  /** Today's heatmap cell, or undefined when the gateway gave no usable answer. */
+  async fetchGrowthToday(credential: WorkBuddyCredential): Promise<WorkBuddyGrowthToday | undefined> {
+    const data = await this.readGrowthData(credential, '/activity/growth/heatmap')
+    if (data === undefined) return undefined
+    const today = typeof data['today'] === 'object' && data['today'] !== null
+      ? data['today'] as Record<string, unknown>
+      : undefined
+    if (today === undefined) return undefined
+    const numberField = (key: string): number => typeof today[key] === 'number' ? today[key] as number : 0
+    return {
+      date: typeof today['date'] === 'string' ? today['date'] : '',
+      isActive: today['is_active'] === true,
+      score: numberField('score'),
+      ...typeof today['status_text'] === 'string' && today['status_text'] !== ''
+        ? { statusText: today['status_text'] as string }
+        : {},
+    }
+  }
+
+  /** Streak + redemption snapshot, or undefined when unreadable. */
+  async fetchGrowthStreak(credential: WorkBuddyCredential): Promise<WorkBuddyGrowthStreak | undefined> {
+    const data = await this.readGrowthData(credential, '/activity/growth/streak')
+    if (data === undefined) return undefined
+    const streak = typeof data['streak'] === 'object' && data['streak'] !== null
+      ? data['streak'] as Record<string, unknown>
+      : {}
+    const redemption = typeof data['redemption_status'] === 'object' && data['redemption_status'] !== null
+      ? data['redemption_status'] as Record<string, unknown>
+      : {}
+    const cards = typeof data['makeup_cards'] === 'object' && data['makeup_cards'] !== null
+      ? data['makeup_cards'] as Record<string, unknown>
+      : {}
+    const num = (obj: Record<string, unknown>, key: string): number =>
+      typeof obj[key] === 'number' ? obj[key] as number : 0
+    // `redemption_status` carries `tier_7d_status: "available" | "locked"` and
+    // a `tiers[]` array. Derive claimable ids from the status fields so a tier
+    // the gateway marks locked is NEVER redeemed (a write we must not send).
+    const availableTiers: string[] = []
+    for (const tier of ['7d', '14d', '28d']) {
+      if (redemption[`tier_${tier}_status`] === 'available') availableTiers.push(tier)
+    }
+    return {
+      days: num(streak, 'days'),
+      monthTotalDays: num(streak, 'month_total_days'),
+      monthConsumedDays: num(streak, 'month_consumed_days'),
+      ...typeof streak['next_tier'] === 'string' && streak['next_tier'] !== ''
+        ? { nextTier: streak['next_tier'] as string }
+        : {},
+      nextTierRemaining: num(streak, 'next_tier_remaining'),
+      availableTiers,
+      makeupCardBalance: num(cards, 'balance'),
+    }
+  }
+
+  /**
+   * Redeem one streak tier. The CALLER must only pass a tier the gateway marked
+   * `available`; this method does not re-check, so the decision stays in the
+   * batch runner where it can be reported and tested. The browser/host route
+   * guards this mutation with POST + loopback like every other write.
+   */
+  async redeemGrowthTier(
+    credential: WorkBuddyCredential,
+    tier: string,
+  ): Promise<WorkBuddyGrowthRedeemResult> {
+    // ISSUE #335: the growth redeem endpoint requires an idempotency key. Without
+    // `client_token` the gateway rejects at parameter validation with 400
+    // `invalid redemption request` BEFORE any business check — so every redeem
+    // failed while the card still showed a green "already redeemed" stamp. A
+    // fresh UUID per call matches the official growth-center front end, which
+    // generates one for every claim; reusing a token would make the gateway
+    // treat the second call as a replay of the first.
+    const response = await fetch(`${billingBase(credential, this.cnBaseOf())}/activity/growth/redeem`, {
+      method: 'POST',
+      headers: billingHeaders(credential, await this.wireIdentity(credential)),
+      body: JSON.stringify({ tier, client_token: randomUUID() }),
+      signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
+    })
+    const envelope = await readEnvelope(response, provenanceOf(credential))
+    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope, provenanceOf(credential))
+    const data = typeof envelope.data === 'object' && envelope.data !== null
+      ? envelope.data as Record<string, unknown>
+      : {}
+    const num = (key: string): number => typeof data[key] === 'number' ? data[key] as number : 0
+    // ISSUE #335: the real response credits are `credit_granted` / `energy_granted`
+    // (plus `cards_granted` / `chances_granted`), not `credit` / `energy`. The old
+    // keys were never exercised because the token-less request always 400'd.
+    // Prefer the upstream names, keep the old ones as a fallback so a gateway
+    // variant using them is still read.
+    const credit = num('credit_granted') || num('credit')
+    const hasEnergy = typeof data['energy_granted'] === 'number' || typeof data['energy'] === 'number'
+    return {
+      tier,
+      credit,
+      ...hasEnergy ? { energy: num('energy_granted') || num('energy') } : {},
+      ...data['already_claimed'] === true ? { alreadyClaimed: true } : {},
     }
   }
 
@@ -5158,8 +7192,8 @@ export class WorkBuddyUpstreamClient {
       body: JSON.stringify({}),
       signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
     })
-    const envelope = await readEnvelope(response)
-    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope)
+    const envelope = await readEnvelope(response, provenanceOf(credential))
+    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope, provenanceOf(credential))
     const wrapper = typeof envelope.data === 'object' && envelope.data !== null
       ? envelope.data as Record<string, unknown>
       : {}
@@ -5248,8 +7282,8 @@ export class WorkBuddyUpstreamClient {
       }),
       signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
     })
-    const envelope = await readEnvelope(response)
-    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope)
+    const envelope = await readEnvelope(response, provenanceOf(credential))
+    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope, provenanceOf(credential))
     const responseWrapper = typeof envelope.data === 'object' && envelope.data !== null
       ? envelope.data as Record<string, unknown>
       : {}
@@ -5264,7 +7298,11 @@ export class WorkBuddyUpstreamClient {
     let total = 0
     let nearestExpiryMs: number | undefined
     let expiringSoon = 0
-    const SOON_MS = 3 * 24 * 60 * 60 * 1000
+    // One instant for the whole response: the window tests below and the
+    // filter's "already expired" test must judge the same row set at the same
+    // moment, and reading the clock per package let a slow read straddle the
+    // boundary for some packages and not others.
+    const nowMs = Date.now()
     const parseDate = (raw: unknown): number | undefined => {
       if (typeof raw === 'number' && raw > 1000000000000) return raw
       if (typeof raw === 'string' && raw !== '') {
@@ -5318,14 +7356,14 @@ export class WorkBuddyUpstreamClient {
       // Drop one-off gifts that are exhausted or already expired: they carry
       // no usable credits and would clutter the nearest-expiry list. Monthly
       // resources (CapacityType 4) are always kept.
-      if (!monthly && (cappedRemain <= 0 || (expiresAtMs !== undefined && expiresAtMs <= Date.now()))) {
+      if (!monthly && (cappedRemain <= 0 || (expiresAtMs !== undefined && expiresAtMs <= nowMs))) {
         continue
       }
       total += cappedRemain
       const expiryMs = expiresAtMs
       if (expiryMs !== undefined) {
         if (nearestExpiryMs === undefined || expiryMs < nearestExpiryMs) nearestExpiryMs = expiryMs
-        if (expiryMs - Date.now() <= SOON_MS) expiringSoon += cappedRemain
+        if (expiryMs - nowMs <= CREDIT_SOON_MS) expiringSoon += cappedRemain
       }
       packages.push({
         packageName: typeof account['PackageName'] === 'string' ? account['PackageName'] : '(unnamed)',
@@ -5336,11 +7374,27 @@ export class WorkBuddyUpstreamClient {
         ...expiresAtMs === undefined ? {} : { expiresAtMs },
       })
     }
+    // The monthly half of "these points are about to be lost" (issue #346).
+    //
+    // Kept as its OWN field rather than folded into `expiringSoon`, for three
+    // reasons: the two are different upstream facts (a gift EXPIRES, a cycle
+    // RESETS and the package survives); every existing reader of
+    // `expiringSoon` documented it as one-off only and several tests assert
+    // that; and the ranking must keep re-evaluating the window against its own
+    // clock at selection time, which a number computed here cannot do. Same
+    // rule as the ranking, though — `monthlyAtRiskOf` is the single
+    // definition, so a warning and a promotion can never describe different
+    // credit.
+    const resetting = monthlyAtRiskOf(packages, nowMs)
     return {
       total,
       packages,
       expiringSoon,
       ...nearestExpiryMs === undefined ? {} : { nearestExpiryMs },
+      ...resetting.amount > 0
+        ? { resettingSoon: resetting.amount }
+        : {},
+      ...resetting.earliestMs === undefined ? {} : { nearestResetMs: resetting.earliestMs },
     }
   }
 }

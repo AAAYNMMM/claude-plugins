@@ -18,16 +18,19 @@
  * history was labelled differently on the two sides.
  *
  * The labelling is pi-ai's replay — which assistant messages it lets survive as
- * thinking at all. `transform-messages.js:68` (1.1.0, the version the host
- * bundles) computes
+ * thinking at all. `transform-messages.js` (1.1.0, the version the host bundled
+ * when this report was written) computes
  *
  *     isSameModel = assistantMsg.provider === model.provider
  *                && assistantMsg.api      === model.api
  *                && assistantMsg.model    === model.id;
  *
- * and for a message that fails it, `:88–96` returns the surviving thinking as
- * `{ type: "text", text: block.thinking }` — downgraded, not dropped — while
- * `:76` drops redacted thinking and `:103` strips tool-call `thoughtSignature`.
+ * and for a message that fails it, it returned the surviving thinking as
+ * `{ type: "text", text: block.thinking }` — downgraded, not dropped — while it
+ * dropped redacted thinking and stripped tool-call `thoughtSignature`. The
+ * comparison is what this report explains and it is unchanged in every pi-ai
+ * generation this plugin declares; only the ELSE branch moved, and pi-ai 1.3
+ * now discards the block instead of rewriting it.
  * `buildParams` runs that transform at `openai-completions.js:896`, before
  * anything is assembled, so a thinking block only stays a thinking block when
  * its message was recorded under the same provider AND the same model id as the
@@ -37,7 +40,8 @@
  * vendor, uniformly — 790 replay records in one real session held that value
  * and no other). Non-survivors are text by the time `:964–971` collects
  * `assistantText`, so they land in `assistantMsg.content` instead. This plugin
- * sets only `compat.supportsReasoningEffort` (`src/adapter.ts:200`), which
+ * sets `compat.supportsReasoningEffort` and `compat.supportsMidConvoSystemMessages`
+ * (`src/adapter.ts`), neither of which touches `requiresThinkingAsText`, which
  * leaves `requiresThinkingAsText` at its `false` default (`:1270`), so the raw
  * field route is the live one rather than the fold-into-content route at `:983`.
  *
@@ -117,6 +121,16 @@ export interface WorkBuddyBodyMessageReport {
   blocks: WorkBuddyBodyBlockReport[]
 }
 
+/** Reasoning-bearing fields in one body, counted without retaining any text. */
+export interface WorkBuddyBodyReasoningSummary {
+  /** Number of non-empty reasoning fields across all messages. */
+  blocks: number
+  /** Total reasoning characters (code points). */
+  chars: number
+  /** Number of messages carrying at least one non-empty reasoning field. */
+  messages: number
+}
+
 /** What one request body was made of. Counts only — never content. */
 export interface WorkBuddyBodyReport {
   /** ISO timestamp, so two captures can be lined up in time. */
@@ -127,6 +141,15 @@ export interface WorkBuddyBodyReport {
   /** Total bytes of the serialized body, as sent. */
   bodyBytes: number
   messageCount: number
+  /** Non-empty reasoning fields in the body that is sent upstream. */
+  reasoning: WorkBuddyBodyReasoningSummary
+  /**
+   * The same summary for the body BEFORE the plugin's request rewrites (#392).
+   * Present only when the caller supplied the original host body. Comparing it
+   * with {@link reasoning} answers whether this plugin dropped reasoning while
+   * preparing the request; it cannot answer whether pi-ai omitted it earlier.
+   */
+  reasoningBeforePrepare?: WorkBuddyBodyReasoningSummary
   /**
    * What the UPSTREAM counted for this request, when it said.
    *
@@ -284,6 +307,21 @@ function describeMessage(message: Record<string, unknown>): WorkBuddyBodyMessage
   return { role, chars, cjkChars, blocks }
 }
 
+/** Count non-empty reasoning fields in an already-described body. */
+function reasoningSummary(messages: readonly WorkBuddyBodyMessageReport[]): WorkBuddyBodyReasoningSummary {
+  let blocks = 0
+  let chars = 0
+  let messagesWithReasoning = 0
+  for (const message of messages) {
+    const reasoning = message.blocks.filter(entry => entry.type === 'reasoning')
+    if (reasoning.length === 0) continue
+    messagesWithReasoning += 1
+    blocks += reasoning.length
+    chars += reasoning.reduce((sum, entry) => sum + entry.chars, 0)
+  }
+  return { blocks, chars, messages: messagesWithReasoning }
+}
+
 /**
  * Describe one serialized request body.
  *
@@ -319,6 +357,7 @@ export function describeBody(bodyJson: string, region: WorkBuddyRegion, nowMs: n
     ...typeof parsed['model'] === 'string' ? { model: parsed['model'] } : {},
     bodyBytes: Buffer.byteLength(bodyJson, 'utf8'),
     messageCount: messages.length,
+    reasoning: reasoningSummary(messages),
     chars,
     cjkChars,
     tools,
@@ -337,6 +376,16 @@ export interface WorkBuddyUsageCounts {
   promptTokens?: number
   completionTokens?: number
   cachedTokens?: number
+  /**
+   * Credits this turn consumed, as the upstream billed it (issue #320).
+   *
+   * The figure is the upstream's own — `creditOfStream` already reads it for
+   * the probe path, and a user asked to see it per turn instead of only in the
+   * account's running total. Absent means "the stream did not say", which is
+   * reported as nothing rather than as zero: a turn whose cost is unknown must
+   * not look free.
+   */
+  credit?: number
 }
 
 /** A finite, non-negative token count, or undefined for anything else. */
@@ -366,12 +415,42 @@ export function usageOfChunk(chunk: Record<string, unknown>): WorkBuddyUsageCoun
     ? tokenCount((details as Record<string, unknown>)['cached_tokens'])
     : undefined
   const cachedTokens = fromDetails ?? tokenCount(record['prompt_cache_hit_tokens'])
-  if (promptTokens === undefined && completionTokens === undefined && cachedTokens === undefined) return undefined
+  // ONLY `usage.credit`. Review found the first version also read a top-level
+  // `chunk['credit']`, on a guess ("the probe uses a whole-stream regex, so it
+  // cannot say where the figure sat"). Two things kill that guess:
+  //
+  //   1. Every measurement this repo has puts it INSIDE `usage` —
+  //      `docs/IMAGE_GEN.md` reads `data.usage.credit` for the real charge, and
+  //      `tests/probe.spec.ts` asserts `{"usage":{"credit":0}}`. There is no
+  //      sample of a top-level one.
+  //   2. The bare key `credit` means something ELSE on the same upstream: the
+  //      enterprise billing endpoint reports `{credit, limitNum}` where `credit`
+  //      is credits ALREADY USED. Accumulating that as "what this turn cost"
+  //      would produce a number that grows every turn for no reason.
+  //
+  // The fallback was also dead code besides: this function returns early when
+  // there is no `usage` object, so `chunk['credit']` was only ever read on a
+  // chunk that already had a `usage` block — where `usage.credit` wins anyway.
+  const credit = creditCount(record['credit'])
+  if (promptTokens === undefined && completionTokens === undefined && cachedTokens === undefined
+    && credit === undefined) return undefined
   return {
     ...promptTokens === undefined ? {} : { promptTokens },
     ...completionTokens === undefined ? {} : { completionTokens },
     ...cachedTokens === undefined ? {} : { cachedTokens },
+    ...credit === undefined ? {} : { credit },
   }
+}
+
+/**
+ * A finite credit figure, or undefined.
+ *
+ * Non-negative is required because a credit cannot be spent backwards; a
+ * negative value would be a refund or a parse artifact, and either way reporting
+ * it as this turn's cost would be wrong.
+ */
+function creditCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
 }
 
 /**
@@ -476,6 +555,8 @@ export async function recordBodyReport(
     env?: NodeJS.ProcessEnv
     nowMs?: number
     onError?: (error: unknown) => void
+    /** Original host body, before this plugin's request rewrites (#392). */
+    sourceBodyJson?: string
   } = {},
 ): Promise<((usage: WorkBuddyUsageCounts | undefined) => void)> {
   const directory = bodyReportDirectory(options.env)
@@ -483,6 +564,10 @@ export async function recordBodyReport(
   try {
     const report = describeBody(bodyJson, region, options.nowMs ?? Date.now())
     if (report === undefined) return () => {}
+    if (options.sourceBodyJson !== undefined) {
+      const before = describeBody(options.sourceBodyJson, region, options.nowMs ?? Date.now())
+      if (before !== undefined) report.reasoningBeforePrepare = before.reasoning
+    }
     await appendBodyReport(directory, report)
     return attachUsage(directory, report, options.onError)
   } catch (error: unknown) {
