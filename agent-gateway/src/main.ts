@@ -280,6 +280,14 @@ async function doSyncGatewayRoutes(
       module: modId,
       targetModel: model.id,
       label: model.labelOverride ?? model.name,
+      // 把上游声明的真实上下文与输出上限带到路由上，供配置生成时
+      // 判定 supports1m（桌面端只认按模型声明的能力，不认裸数字）
+      ...(typeof model.contextWindow === 'number' && model.contextWindow > 0
+        ? { contextWindow: model.contextWindow }
+        : {}),
+      ...(typeof model.maxTokens === 'number' && model.maxTokens > 0
+        ? { maxTokens: model.maxTokens }
+        : {}),
     }
   }
 

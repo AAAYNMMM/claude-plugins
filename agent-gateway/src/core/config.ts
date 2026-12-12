@@ -362,11 +362,23 @@ export function applyGatewayToClaude(
     } catch {}
   }
 
-  // 构建网关模型条目
-  const models = Object.entries(routes).map(([alias, r]) => ({
-    name: alias,
-    labelOverride: r.label ?? alias,
-  }))
+  // 构建网关模型条目。
+  // Claude 桌面端真正的 1M 上下文开关是按「模型」声明的：
+  //   inferenceModels[i].supports1m = true  → 该模型支持长上下文
+  //   provider.modelPrefer1mContext = true  → 对所有 supports1m 的模型实际启用
+  // 见 app.asar 的 l1o()：prefer1mAll && e.supports1m ? { ...e, prefer1m: true } : e
+  // 只写 vendor 侧的 contextWindow 数字不会被这个版本识别（会被当成未知设置忽略）。
+  const LONG_CONTEXT_THRESHOLD = 200_000
+  const models = Object.entries(routes).map(([alias, r]) => {
+    const contextWindow = typeof r.contextWindow === 'number' && r.contextWindow > 0 ? r.contextWindow : undefined
+    // 超过 200K 即视为长上下文模型（Hy4 的 960K 与各家 1M 都涵盖）
+    const supportsLong = contextWindow !== undefined && contextWindow > LONG_CONTEXT_THRESHOLD
+    return {
+      name: alias,
+      labelOverride: r.label ?? alias,
+      ...(contextWindow !== undefined ? { supports1m: supportsLong } : {}),
+    }
+  })
 
   // 读取已有网关条目，保留其缓存（如原 sealed API key 结构），只更新网关字段
   const gatewayPath = join(libDir, `${GATEWAY_PROVIDER_ENTRY_ID}.json`)
@@ -384,6 +396,13 @@ export function applyGatewayToClaude(
   // 本地回环网关走 Bearer token；token 由网关自身校验，不依赖 Claude 的 sealed 凭据
   gatewayConfig.inferenceCredentialKind = 'static'
   gatewayConfig.inferenceGatewayAuthScheme = 'bearer'
+
+  // 启用 1M 上下文：这个字段是 Claude 桌面端认的开关，配合每条模型的 supports1m 使用。
+  gatewayConfig.modelPrefer1mContext = true
+
+  // contextWindowByModel 是较新版本才有的字段；当前版本会把它当未知设置忽略，
+  // 留着只会在设置页出现「忽略无法识别的设置」提示，因此不再写入。
+  delete gatewayConfig.contextWindowByModel
 
   writeFileAtomicSync(gatewayPath, `${JSON.stringify(gatewayConfig, null, 2)}\n`)
 

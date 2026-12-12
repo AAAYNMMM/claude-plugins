@@ -64,6 +64,10 @@ export interface ModuleModelInfo {
   recommendedAlias?: string
   labelOverride: string
   description?: string
+  /** 上游声明的真实上下文窗口（tokens） */
+  contextWindow?: number
+  /** 上游声明的单次最大输出 tokens */
+  maxTokens?: number
 }
 
 export interface ModuleStatus {
@@ -90,6 +94,10 @@ export interface RouteConfig {
   module: string
   targetModel?: string
   label?: string
+  /** 上游声明的真实上下文窗口（tokens）；写入 Claude 的 contextWindowByModel */
+  contextWindow?: number
+  /** 上游声明的单次最大输出 tokens */
+  maxTokens?: number
 }
 
 export interface GatewayConfig {

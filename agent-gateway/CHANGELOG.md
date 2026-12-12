@@ -1,5 +1,17 @@
 # 更新日志
 
+## 0.2.1
+
+### 修复
+
+- **长上下文（1M）不生效**：Claude 桌面端不认裸的上下文数字，而是按模型声明能力。现在会把上游返回的 `contextWindow` 一路带到路由，并在 `inferenceModels` 的每个条目上写入 `supports1m`（上下文 > 200K 即为 true），配合 `modelPrefer1mContext: true` 让桌面端真正分配长上下文。
+  - 依据 `app.asar` 的 `l1o()`：`prefer1mAll && e.supports1m ? { ...e, prefer1m: true } : e`。只写数字不会生效。
+- **设置页反复提示「忽略无法识别的设置」**：`contextWindowByModel` 是更新版本才有的字段，当前桌面端会把它当未知设置忽略并提示。不再写入该字段，消除提示。
+
+### 变更
+
+- `RouteConfig` 与 `ModuleModelInfo` 增加 `contextWindow` / `maxTokens`，供能力标记使用。
+
 ## 0.2.0
 
 ### 新增

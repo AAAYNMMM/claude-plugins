@@ -331,6 +331,8 @@ export class WorkBuddyModule implements GatewayModule {
       name?: string
       creditMultiplier?: number
       free?: boolean
+      contextWindow?: number
+      maxTokens?: number
     }> = []
 
     // 实时从上游拉取到的模型目录
@@ -344,6 +346,8 @@ export class WorkBuddyModule implements GatewayModule {
           name: m.name ?? m.id,
           creditMultiplier: mult,
           free: mult === 0 || known?.free || m.id.toLowerCase().includes('free'),
+          contextWindow: typeof m.contextWindow === 'number' ? m.contextWindow : undefined,
+          maxTokens: typeof m.maxTokens === 'number' ? m.maxTokens : undefined,
         })
       }
     }
@@ -395,6 +399,13 @@ export class WorkBuddyModule implements GatewayModule {
         name: m.name ?? m.id,
         labelOverride: label,
         description: `WorkBuddy ${m.name ?? m.id}`,
+        // 上游声明的真实上下文与输出上限，供路由汇总后生成 supports1m 等能力标记
+        ...(typeof m.contextWindow === 'number' && m.contextWindow > 0
+          ? { contextWindow: m.contextWindow }
+          : {}),
+        ...(typeof m.maxTokens === 'number' && m.maxTokens > 0
+          ? { maxTokens: m.maxTokens }
+          : {}),
       }
     })
   }
